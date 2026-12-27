@@ -1,0 +1,442 @@
+//! Caché local de precios en SQLite (T038/T039/T047, data-model.md, research.md R10).
+//!
+//! Una conexión por hilo (el hilo de refresco escribe; la UI lee). WAL permite leer mientras se escribe.
+
+use std::path::{Path, PathBuf};
+
+use ec_core::events::{SourceId, SourceStatus};
+use ec_core::time::{Timestamp, age_secs};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
+
+use crate::guard::SourceGuard;
+use crate::model::{League, LeagueKind, PriceLine};
+
+const SCHEMA: &str = r"
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+-- Presupuesto de memoria (constitución): ~1 MB de caché de páginas por conexión en vez de ~8 MB.
+PRAGMA cache_size = -1024;
+PRAGMA temp_store = FILE;
+CREATE TABLE IF NOT EXISTS league (
+    name TEXT PRIMARY KEY,
+    hardcore INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    is_current INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS price (
+    league TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    value_divine REAL NOT NULL,
+    exalted_per_divine REAL NOT NULL,
+    chaos_per_divine REAL NOT NULL,
+    trend_7d REAL,
+    volume REAL,
+    icon_url TEXT,
+    source TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY (league, item_id)
+);
+CREATE INDEX IF NOT EXISTS price_name ON price (league, name COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS price_daily (
+    league TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    avg_value_divine REAL NOT NULL,
+    samples INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (league, item_id, day)
+);
+CREATE TABLE IF NOT EXISTS source_state (
+    source TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    last_ok_at INTEGER,
+    next_allowed_at INTEGER,
+    last_error TEXT
+);
+";
+
+/// Precio servido a la UI (contracts/core-interfaces.md `CachedPrice`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CachedPrice {
+    pub item_id: String,
+    pub name: String,
+    pub category: String,
+    pub value_divine: f64,
+    pub exalted_per_divine: f64,
+    pub chaos_per_divine: f64,
+    pub trend_7d: Option<f64>,
+    pub icon_url: Option<String>,
+    pub source: SourceId,
+    pub fetched_at: Timestamp,
+    /// `now > price.expires_at`
+    pub stale: bool,
+}
+
+impl CachedPrice {
+    #[must_use]
+    pub fn age_secs(&self, now: Timestamp) -> u64 {
+        age_secs(now, self.fetched_at)
+    }
+
+    #[must_use]
+    pub fn value_exalted(&self) -> f64 {
+        self.value_divine * self.exalted_per_divine
+    }
+
+    /// `None` si la fuente no dio la tasa a Chaos.
+    #[must_use]
+    pub fn value_chaos(&self) -> Option<f64> {
+        (self.chaos_per_divine > 0.0).then_some(self.value_divine * self.chaos_per_divine)
+    }
+}
+
+pub struct Cache {
+    conn: Connection,
+    path: PathBuf,
+}
+
+/// Resultado de abrir la caché.
+pub struct Opened {
+    pub cache: Cache,
+    /// La base de datos estaba dañada y se ha recreado (se renombró la original).
+    pub recreated: bool,
+}
+
+enum OpenError {
+    /// El fichero no es una base de datos válida o está dañado: se puede recrear.
+    Corrupt(String),
+    /// Bloqueo, permisos, E/S…: no se toca el fichero.
+    Other(rusqlite::Error),
+}
+
+fn is_corruption(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _)
+        if matches!(f.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))
+}
+
+fn try_open(path: &Path) -> Result<Connection, OpenError> {
+    let classify = |e: rusqlite::Error| {
+        if is_corruption(&e) {
+            OpenError::Corrupt(e.to_string())
+        } else {
+            OpenError::Other(e)
+        }
+    };
+    let conn = Connection::open(path).map_err(classify)?;
+    // El hilo de refresco y la UI comparten el fichero: esperar a que se libere en vez de fallar al momento.
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(OpenError::Other)?;
+    let ok: String = conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(classify)?;
+    if ok != "ok" {
+        return Err(OpenError::Corrupt(ok));
+    }
+    conn.execute_batch(SCHEMA).map_err(classify)?;
+    Ok(conn)
+}
+
+impl Cache {
+    /// Abre (o crea) la caché. Solo si está **dañada** (no si está bloqueada o sin permisos) la renombra a
+    /// `.corrupt-<fecha>` y crea una nueva (FR-020: la configuración vive en otro fichero y no se toca).
+    pub fn open(path: &Path) -> rusqlite::Result<Opened> {
+        let cache = |conn| Cache {
+            conn,
+            path: path.to_owned(),
+        };
+        match try_open(path) {
+            Ok(conn) => Ok(Opened {
+                cache: cache(conn),
+                recreated: false,
+            }),
+            Err(OpenError::Other(e)) => Err(e),
+            Err(OpenError::Corrupt(e)) => {
+                tracing::warn!(%e, "caché dañada: se recrea");
+                let backup = path.with_extension(format!("sqlite.corrupt-{}", Timestamp::now().utc_day()));
+                for suffix in ["", "-wal", "-shm"] {
+                    let from = PathBuf::from(format!("{}{suffix}", path.display()));
+                    if from.exists() {
+                        let to = PathBuf::from(format!("{}{suffix}", backup.display()));
+                        let _ = std::fs::rename(&from, &to).or_else(|_| std::fs::remove_file(&from));
+                    }
+                }
+                let conn = try_open(path).map_err(|e| match e {
+                    OpenError::Other(e) => e,
+                    OpenError::Corrupt(_) => rusqlite::Error::InvalidQuery,
+                })?;
+                Ok(Opened {
+                    cache: cache(conn),
+                    recreated: true,
+                })
+            }
+        }
+    }
+
+    /// Guarda las ligas (data-model.md `league.*`).
+    pub fn upsert_leagues(&self, leagues: &[League]) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        if !leagues.is_empty() {
+            // Las ligas que ya no publica ninguna fuente han terminado: fuera de la lista (T047 las detecta por su historial).
+            let names: Vec<&str> = leagues.iter().map(|l| l.name.as_str()).collect();
+            let existing: Vec<String> = {
+                let mut st = tx.prepare("SELECT name FROM league")?;
+                st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            for old in existing.iter().filter(|n| !names.contains(&n.as_str())) {
+                tx.execute("DELETE FROM league WHERE name = ?1", params![old])?;
+            }
+        }
+        tx.execute("UPDATE league SET is_current = 0", [])?;
+        for l in leagues {
+            tx.execute(
+                "INSERT INTO league (name, hardcore, kind, is_current, source, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(name) DO UPDATE SET hardcore = excluded.hardcore, kind = excluded.kind,
+                     is_current = excluded.is_current, source = excluded.source, fetched_at = excluded.fetched_at",
+                params![l.name, l.hardcore, l.kind.as_str(), l.is_current, l.source.as_str(), l.fetched_at.0],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Ligas guardadas (para trabajar sin conexión).
+    pub fn leagues(&self) -> rusqlite::Result<Vec<League>> {
+        let mut st = self.conn.prepare("SELECT name, hardcore, kind, is_current, source, fetched_at FROM league ORDER BY is_current DESC, name")?;
+        st.query_map([], |r| {
+            Ok(League {
+                name: r.get(0)?,
+                hardcore: r.get(1)?,
+                kind: LeagueKind::parse(&r.get::<_, String>(2)?),
+                is_current: r.get(3)?,
+                source: SourceId::parse(&r.get::<_, String>(4)?).unwrap_or(SourceId::PoeNinja),
+                fetched_at: Timestamp(r.get(5)?),
+            })
+        })?
+        .collect()
+    }
+
+    /// Inserta/actualiza el último valor de cada item y su resumen diario (FR-011, FR-012a).
+    ///
+    /// data-model.md: `price.*` y `price_daily.league` + `price_daily.item_id` + `price_daily.day` (fecha UTC de
+    /// `price.fetched_at`), con media incremental de `price_daily.avg_value_divine` y `price_daily.samples`.
+    pub fn upsert_prices(
+        &self,
+        league: &str,
+        lines: &[PriceLine],
+        source: SourceId,
+        at: Timestamp,
+        ttl_secs: i64,
+    ) -> rusqlite::Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let day = at.utc_day();
+        let expires = at.plus_secs(ttl_secs).0;
+        {
+            let mut up = tx.prepare_cached(
+                "INSERT INTO price (league, item_id, name, category, value_divine, exalted_per_divine, chaos_per_divine,
+                                    trend_7d, volume, icon_url, source, fetched_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(league, item_id) DO UPDATE SET name = excluded.name, category = excluded.category,
+                     value_divine = excluded.value_divine, exalted_per_divine = excluded.exalted_per_divine,
+                     chaos_per_divine = CASE WHEN excluded.chaos_per_divine > 0 THEN excluded.chaos_per_divine ELSE price.chaos_per_divine END,
+                     trend_7d = excluded.trend_7d, volume = excluded.volume,
+                     icon_url = COALESCE(excluded.icon_url, price.icon_url), source = excluded.source,
+                     fetched_at = excluded.fetched_at, expires_at = excluded.expires_at",
+            )?;
+            let mut daily = tx.prepare_cached(
+                "INSERT INTO price_daily (league, item_id, day, avg_value_divine, samples, source) VALUES (?1, ?2, ?3, ?4, 1, ?5)
+                 ON CONFLICT(league, item_id, day) DO UPDATE SET
+                     avg_value_divine = avg_value_divine + (excluded.avg_value_divine - avg_value_divine) / (samples + 1),
+                     samples = samples + 1, source = excluded.source",
+            )?;
+            // Las filas de esta categoría que no vienen en la respuesta (items retirados, o ids de la otra fuente)
+            // se borran: si no, su caducidad vencida haría refrescar sin parar y duplicaría nombres.
+            if let Some(cat) = lines.first().map(|l| l.category.as_str()) {
+                tx.execute(
+                    "DELETE FROM price WHERE league = ?1 AND category = ?2 AND fetched_at < ?3",
+                    params![league, cat, at.0],
+                )?;
+            }
+            for l in lines {
+                up.execute(params![
+                    league,
+                    l.item_id,
+                    l.name,
+                    l.category,
+                    l.value_divine,
+                    l.exalted_per_divine,
+                    l.chaos_per_divine,
+                    l.trend_7d,
+                    l.volume,
+                    l.icon_url,
+                    source.as_str(),
+                    at.0,
+                    expires
+                ])?;
+                daily.execute(params![league, l.item_id, day, l.value_divine, source.as_str()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(lines.len())
+    }
+
+    fn row_to_price(r: &rusqlite::Row<'_>, now: Timestamp) -> rusqlite::Result<CachedPrice> {
+        let expires: i64 = r.get(10)?;
+        Ok(CachedPrice {
+            item_id: r.get(0)?,
+            name: r.get(1)?,
+            category: r.get(2)?,
+            value_divine: r.get(3)?,
+            exalted_per_divine: r.get(4)?,
+            chaos_per_divine: r.get(5)?,
+            trend_7d: r.get(6)?,
+            icon_url: r.get(7)?,
+            source: SourceId::parse(&r.get::<_, String>(8)?).unwrap_or(SourceId::PoeNinja),
+            fetched_at: Timestamp(r.get(9)?),
+            stale: now.0 > expires,
+        })
+    }
+
+    const COLS: &'static str = "item_id, name, category, value_divine, exalted_per_divine, chaos_per_divine, trend_7d, icon_url, source, fetched_at, expires_at";
+
+    /// Precio exacto por nombre (sin distinguir mayúsculas), siempre filtrado por liga.
+    pub fn lookup(&self, league: &str, name: &str, now: Timestamp) -> rusqlite::Result<Option<CachedPrice>> {
+        let sql = format!(
+            "SELECT {} FROM price WHERE league = ?1 AND name = ?2 COLLATE NOCASE ORDER BY fetched_at DESC LIMIT 1",
+            Self::COLS
+        );
+        self.conn
+            .query_row(&sql, params![league, name], |r| Self::row_to_price(r, now))
+            .optional()
+    }
+
+    /// Búsqueda por texto: primero los que empiezan por `q`, luego los que lo contienen; por volumen.
+    pub fn search(
+        &self,
+        league: &str,
+        q: &str,
+        limit: usize,
+        now: Timestamp,
+    ) -> rusqlite::Result<Vec<CachedPrice>> {
+        let esc = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let sql = format!(
+            "SELECT {} FROM price WHERE league = ?1 AND name LIKE ?2 ESCAPE '\\'
+             ORDER BY (name LIKE ?3 ESCAPE '\\') DESC, COALESCE(volume, 0) DESC, name LIMIT ?4",
+            Self::COLS
+        );
+        let mut st = self.conn.prepare_cached(&sql)?;
+        st.query_map(
+            params![
+                league,
+                format!("%{esc}%"),
+                format!("{esc}%"),
+                i64::try_from(limit).unwrap_or(50)
+            ],
+            |r| Self::row_to_price(r, now),
+        )?
+        .collect()
+    }
+
+    /// Caducidad más próxima de los precios de la liga (`None` si no hay precios).
+    pub fn next_expiry(&self, league: &str) -> rusqlite::Result<Option<Timestamp>> {
+        let v: Option<i64> = self.conn.query_row(
+            "SELECT MIN(expires_at) FROM price WHERE league = ?1",
+            params![league],
+            |r| r.get(0),
+        )?;
+        Ok(v.map(Timestamp))
+    }
+
+    /// Momento del último refresco de la liga (`None` si no hay precios).
+    pub fn last_fetch(&self, league: &str) -> rusqlite::Result<Option<Timestamp>> {
+        let v: Option<i64> = self.conn.query_row(
+            "SELECT MAX(fetched_at) FROM price WHERE league = ?1",
+            params![league],
+            |r| r.get(0),
+        )?;
+        Ok(v.map(Timestamp))
+    }
+
+    pub fn save_source_state(&self, source: SourceId, g: &SourceGuard) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO source_state (source, status, last_ok_at, next_allowed_at, last_error) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(source) DO UPDATE SET status = excluded.status, last_ok_at = excluded.last_ok_at,
+                 next_allowed_at = excluded.next_allowed_at, last_error = excluded.last_error",
+            params![source.as_str(), g.status.as_str(), g.last_ok_at.map(|t| t.0), g.next_allowed_at.map(|t| t.0), g.last_error],
+        )?;
+        Ok(())
+    }
+
+    pub fn source_status(&self, source: SourceId) -> rusqlite::Result<Option<SourceStatus>> {
+        let s: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM source_state WHERE source = ?1",
+                params![source.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(s.map(|s| match s.as_str() {
+            "error" => SourceStatus::Error,
+            "limited" => SourceStatus::Limited,
+            "offline" => SourceStatus::Offline,
+            _ => SourceStatus::Ok,
+        }))
+    }
+
+    /// Ligas con historial diario que ya no figuran entre las vigentes (T047).
+    pub fn ended_leagues_with_history(&self, active: &[String]) -> rusqlite::Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT DISTINCT league FROM price_daily ORDER BY league")?;
+        let all: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(all.into_iter().filter(|l| !active.contains(l)).collect())
+    }
+
+    /// Archiva el historial de `league` en `archive-<liga>.sqlite` junto a la caché y lo borra de ella.
+    pub fn archive_league(&self, league: &str) -> rusqlite::Result<PathBuf> {
+        let safe: String = league
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let dest = self.path.with_file_name(format!("archive-{safe}.sqlite"));
+        self.conn
+            .execute("ATTACH DATABASE ?1 AS arch", params![dest.to_string_lossy()])?;
+        let r = (|| -> rusqlite::Result<()> {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS arch.price_daily (league TEXT NOT NULL, item_id TEXT NOT NULL, day TEXT NOT NULL,
+                     avg_value_divine REAL NOT NULL, samples INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY (league, item_id, day));",
+            )?;
+            self.conn.execute(
+                "INSERT OR REPLACE INTO arch.price_daily SELECT * FROM price_daily WHERE league = ?1",
+                params![league],
+            )?;
+            Ok(())
+        })();
+        self.conn.execute("DETACH DATABASE arch", [])?;
+        r?;
+        self.delete_league_history(league)?;
+        Ok(dest)
+    }
+
+    /// Borra el historial y los precios de `league`.
+    pub fn delete_league_history(&self, league: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM price_daily WHERE league = ?1", params![league])?;
+        self.conn
+            .execute("DELETE FROM price WHERE league = ?1", params![league])?;
+        Ok(())
+    }
+
+    /// Filas del resumen diario (para tests y diagnóstico).
+    pub fn daily_rows(&self, league: &str) -> rusqlite::Result<Vec<(String, String, f64, i64)>> {
+        let mut st = self.conn.prepare("SELECT item_id, day, avg_value_divine, samples FROM price_daily WHERE league = ?1 ORDER BY item_id, day")?;
+        st.query_map(params![league], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect()
+    }
+}

@@ -1,0 +1,74 @@
+use ec_core::config::{Config, REFRESH_DEFAULT, RefCurrency};
+
+#[test]
+fn missing_file_gives_defaults_without_warnings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, warn) = Config::load(&tmp.path().join("config.toml"));
+    assert_eq!(cfg, Config::default());
+    assert_eq!(warn, [] as [std::string::String; 0]);
+    assert_eq!(
+        cfg.hotkeys.get("overlay.toggle").map(String::as_str),
+        Some("Alt+Shift+O")
+    );
+}
+
+#[test]
+fn invalid_fields_fall_back_with_warnings() {
+    let (cfg, warn) = Config::parse(
+        r#"
+        league = 42
+        reference_currency = "mirror"
+        refresh_minutes = 5
+        autostart = "sí"
+        [overlay.panels.status]
+        x = 1.5
+        y = 0.1
+        "#,
+    );
+    assert_eq!(cfg.league, None);
+    assert_eq!(cfg.reference_currency, RefCurrency::Exalted);
+    assert_eq!(cfg.refresh_minutes, REFRESH_DEFAULT);
+    assert!(!cfg.autostart);
+    assert_eq!(
+        cfg.overlay.panels["status"],
+        Config::default().overlay.panels["status"]
+    );
+    assert_eq!(warn.len(), 5, "{warn:?}");
+}
+
+#[test]
+fn refresh_bounds() {
+    for (v, ok) in [(9, false), (10, true), (240, true), (241, false), (-1, false)] {
+        let (cfg, warn) = Config::parse(&format!("refresh_minutes = {v}"));
+        assert_eq!(warn.is_empty(), ok, "valor {v}");
+        if ok {
+            assert_eq!(i64::from(cfg.refresh_minutes), v);
+        }
+    }
+}
+
+#[test]
+fn not_toml_is_tolerated() {
+    let (cfg, warn) = Config::parse("esto no es [toml");
+    assert_eq!(cfg, Config::default());
+    assert_eq!(warn.len(), 1);
+}
+
+#[test]
+fn roundtrip_save_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sub").join("config.toml");
+    let mut cfg = Config {
+        league: Some("Standard".into()),
+        reference_currency: RefCurrency::Divine,
+        refresh_minutes: 60,
+        autostart: true,
+        ..Config::default()
+    };
+    cfg.hotkeys.insert("window.show".into(), String::new());
+    cfg.save(&path).unwrap();
+    let (loaded, warn) = Config::load(&path);
+    assert!(warn.is_empty(), "{warn:?}");
+    assert_eq!(loaded, cfg);
+    assert!(!path.with_extension("toml.tmp").exists());
+}

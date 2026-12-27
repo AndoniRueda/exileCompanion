@@ -1,0 +1,31 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "exile-companion"
+path = "src/main.rs"
+
+[dependencies]
+ec-core.workspace = true
+ec-prices.workspace = true
+ec-win.workspace = true
+eframe.workspace = true
+egui.workspace = true
+tracing.workspace = true
+tray-icon.workspace = true
+global-hotkey.workspace = true
+
+[build-dependencies]
+embed-resource = "3"
+
+[lints]
+workspace = true
+
+[features]
+# Solo para el spike R2: comparar el consumo de RAM de glow frente a wgpu
+wgpu = ["eframe/wgpu"]

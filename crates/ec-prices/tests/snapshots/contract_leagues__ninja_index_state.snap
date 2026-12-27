@@ -1,0 +1,28 @@
+---
+source: crates/ec-prices/tests/contract_leagues.rs
+expression: names
+---
+- - Conquerors of Wraeclast
+  - false
+  - challenge
+  - true
+- - HC Conquerors of Wraeclast
+  - true
+  - challenge
+  - true
+- - Standard
+  - false
+  - permanent
+  - false
+- - Hardcore
+  - true
+  - permanent
+  - false
+- - Early Access
+  - false
+  - permanent
+  - false
+- - HC Early Access
+  - true
+  - permanent
+  - false

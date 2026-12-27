@@ -1,0 +1,60 @@
+---
+source: crates/ec-prices/tests/contract_prices.rs
+expression: snap
+---
+- - adaptive-catalyst
+  - Adaptive Catalyst
+- - breach-splinter
+  - Breach Splinter
+- - breachstone
+  - Breachstone
+- - carapace-catalyst
+  - Carapace Catalyst
+- - eshs-catalyst
+  - "Esh's Catalyst"
+- - flesh-catalyst
+  - Flesh Catalyst
+- - necrotic-catalyst
+  - Necrotic Catalyst
+- - reaver-catalyst
+  - Reaver Catalyst
+- - refined-carapace-catalyst
+  - Refined Carapace Catalyst
+- - refined-chayulas-catalyst
+  - "Refined Chayula's Catalyst"
+- - refined-necrotic-catalyst
+  - Refined Necrotic Catalyst
+- - refined-skittering-catalyst
+  - Refined Skittering Catalyst
+- - refined-tuls-catalyst
+  - "Refined Tul's Catalyst"
+- - sibilant-catalyst
+  - Sibilant Catalyst
+- - uul-netols-catalyst
+  - "Uul-Netol's Catalyst"
+- - xophs-catalyst
+  - "Xoph's Catalyst"
+- - chayulas-catalyst
+  - "Chayula's Catalyst"
+- - neural-catalyst
+  - Neural Catalyst
+- - refined-adaptive-catalyst
+  - Refined Adaptive Catalyst
+- - refined-eshs-catalyst
+  - "Refined Esh's Catalyst"
+- - refined-flesh-catalyst
+  - Refined Flesh Catalyst
+- - refined-neural-catalyst
+  - Refined Neural Catalyst
+- - refined-reaver-catalyst
+  - Refined Reaver Catalyst
+- - refined-sibilant-catalyst
+  - Refined Sibilant Catalyst
+- - refined-uul-netols-catalyst
+  - "Refined Uul-Netol's Catalyst"
+- - refined-xophs-catalyst
+  - "Refined Xoph's Catalyst"
+- - skittering-catalyst
+  - Skittering Catalyst
+- - tuls-catalyst
+  - "Tul's Catalyst"
