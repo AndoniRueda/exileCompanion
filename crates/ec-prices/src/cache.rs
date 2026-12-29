@@ -52,6 +52,19 @@ CREATE TABLE IF NOT EXISTS price_daily (
     source TEXT NOT NULL,
     PRIMARY KEY (league, item_id, day)
 );
+CREATE TABLE IF NOT EXISTS check_history (
+    league TEXT NOT NULL,
+    base TEXT NOT NULL,
+    rarity TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    value_ex REAL,
+    min_ex REAL,
+    max_ex REAL,
+    reliability TEXT,
+    total INTEGER NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS check_history_base ON check_history (league, base, at);
 CREATE TABLE IF NOT EXISTS source_state (
     source TEXT PRIMARY KEY,
     status TEXT NOT NULL,
@@ -98,6 +111,25 @@ impl CachedPrice {
         (self.chaos_per_divine > 0.0).then_some(self.value_divine * self.chaos_per_divine)
     }
 }
+
+/// Un price check de trade guardado en local (spec 003: historial de tus tasaciones). Sin datos de
+/// otros jugadores: solo el resultado.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckRecord {
+    pub league: String,
+    pub base: String,
+    pub rarity: String,
+    pub mode: String,
+    pub value_ex: Option<f64>,
+    pub min_ex: Option<f64>,
+    pub max_ex: Option<f64>,
+    pub reliability: Option<String>,
+    pub total: u32,
+    pub at: Timestamp,
+}
+
+/// Días que se conserva el historial de price checks.
+const CHECK_HISTORY_DAYS: i64 = 90;
 
 pub struct Cache {
     conn: Connection,
@@ -350,6 +382,48 @@ impl Cache {
         let mut st = self.conn.prepare_cached(&sql)?;
         st.query_map(params![league], |r| Self::row_to_price(r, now))?
             .collect()
+    }
+
+    /// Guarda un price check (y borra los de hace más de 90 días).
+    pub fn record_check(&self, r: &CheckRecord) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO check_history (league, base, rarity, mode, value_ex, min_ex, max_ex, reliability, total, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![r.league, r.base, r.rarity, r.mode, r.value_ex, r.min_ex, r.max_ex, r.reliability, r.total, r.at.0],
+        )?;
+        self.conn.execute(
+            "DELETE FROM check_history WHERE at < ?1",
+            params![r.at.0 - CHECK_HISTORY_DAYS * 86_400],
+        )?;
+        Ok(())
+    }
+
+    /// Últimos price checks de una base en la liga, del más reciente al más antiguo.
+    pub fn check_history(
+        &self,
+        league: &str,
+        base: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<CheckRecord>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT league, base, rarity, mode, value_ex, min_ex, max_ex, reliability, total, at FROM check_history
+             WHERE league = ?1 AND base = ?2 ORDER BY at DESC LIMIT ?3",
+        )?;
+        st.query_map(params![league, base, i64::try_from(limit).unwrap_or(10)], |r| {
+            Ok(CheckRecord {
+                league: r.get(0)?,
+                base: r.get(1)?,
+                rarity: r.get(2)?,
+                mode: r.get(3)?,
+                value_ex: r.get(4)?,
+                min_ex: r.get(5)?,
+                max_ex: r.get(6)?,
+                reliability: r.get(7)?,
+                total: r.get(8)?,
+                at: Timestamp(r.get(9)?),
+            })
+        })?
+        .collect()
     }
 
     /// Hasta `days` medias diarias en Divine, de la más antigua a la más reciente.

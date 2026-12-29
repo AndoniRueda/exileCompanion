@@ -1,0 +1,19 @@
+Item Class: Helmets
+Rarity: Unique
+Goldrim
+Felt Cap
+--------
+Evasion Rating: 30
+--------
+Requires: Level 5
+--------
+Item Level: 52
+--------
+{ Unique Modifier — Defences }
++31(30-50) to Evasion Rating
+{ Unique Modifier — Elemental, Resistance }
++31(30-35)% to all Elemental Resistances
+{ Unique Modifier }
+10% reduced Rarity of Items found
+--------
+No metal slips as easily through the fingers as gold.

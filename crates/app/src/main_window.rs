@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Color32, RichText};
 
-use ec_core::config::{Config, PanelPos};
+use ec_core::config::{Config, CopyChord, PanelPos};
 use ec_core::events::{ActionId, WarningKind};
 use ec_core::hotkeys::{ActionRegistry, Chord, HotkeyConflict, Key};
 use ec_core::{DISCLAIMER, time};
@@ -54,6 +54,8 @@ pub enum UiCommand {
         clear_other: Option<&'static str>,
     },
     SetLeague(String),
+    /// Combinación que envía el price check para copiar el objeto (spec 003 FR-002).
+    SetCopyChord(CopyChord),
     RefreshNow,
     ArchiveLeague(String),
     DeleteLeague(String),
@@ -139,7 +141,7 @@ impl MainWindow {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button("⟳ Actualizar")
+                        .button("Actualizar")
                         .on_hover_text("Descargar ligas y precios ahora")
                         .clicked()
                     {
@@ -434,6 +436,18 @@ fn ajustes(ui: &mut egui::Ui, view: &View<'_>, commands: &mut Vec<UiCommand>) {
     {
         commands.push(UiCommand::SetAutostart(autostart));
     }
+    ui.add_space(8.0);
+    ui.group(|ui| {
+        ui.strong("Price check");
+        ui.label("Al pulsar su atajo, la app envía al juego una sola combinación de copia:");
+        let mut chord = config.price_check.copy_chord;
+        for c in [CopyChord::Advanced, CopyChord::Plain] {
+            ui.radio_value(&mut chord, c, c.label_es());
+        }
+        if chord != config.price_check.copy_chord {
+            commands.push(UiCommand::SetCopyChord(chord));
+        }
+    });
     ui.add_space(8.0);
     posicion_overlay(ui, config, commands);
     ui.add_space(8.0);

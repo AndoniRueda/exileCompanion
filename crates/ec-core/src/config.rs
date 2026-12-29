@@ -44,6 +44,47 @@ impl RefCurrency {
     }
 }
 
+/// Combinación que el price check envía al juego para copiar el objeto (spec 003 FR-002).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub enum CopyChord {
+    /// Copia avanzada: incluye tiers y rangos de los mods.
+    #[default]
+    #[serde(rename = "Ctrl+Alt+C")]
+    Advanced,
+    #[serde(rename = "Ctrl+C")]
+    Plain,
+}
+
+impl CopyChord {
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.replace(' ', "").to_ascii_lowercase().as_str() {
+            "ctrl+alt+c" => Some(Self::Advanced),
+            "ctrl+c" => Some(Self::Plain),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn chord(self) -> crate::hotkeys::Chord {
+        use crate::hotkeys::{Chord, Key};
+        Chord::new(true, self == Self::Advanced, false, Key::Letter('C'))
+    }
+
+    #[must_use]
+    pub fn label_es(self) -> &'static str {
+        match self {
+            Self::Advanced => "Ctrl+Alt+C (avanzada: con tiers y rangos)",
+            Self::Plain => "Ctrl+C (normal)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+pub struct PriceCheckConfig {
+    pub copy_chord: CopyChord,
+}
+
 /// Posición de un panel del overlay, relativa (0–1) a la ventana del juego.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct PanelPos {
@@ -68,6 +109,7 @@ pub struct Config {
     /// `ActionId → chord` ("" = sin asignar). La validación de chords vive en `hotkeys` (T025).
     pub hotkeys: BTreeMap<String, String>,
     pub overlay: OverlayConfig,
+    pub price_check: PriceCheckConfig,
 }
 
 impl Default for Config {
@@ -76,6 +118,7 @@ impl Default for Config {
             ("overlay.toggle", "Alt+Shift+O"),
             ("window.show", "Alt+Shift+W"),
             ("overlay.demo_panel", "Alt+Shift+P"),
+            ("pricecheck.run", "Alt+D"),
         ]
         .into_iter()
         .map(|(a, c)| (a.to_owned(), c.to_owned()))
@@ -97,6 +140,7 @@ impl Default for Config {
             autostart: false,
             hotkeys,
             overlay: OverlayConfig { panels },
+            price_check: PriceCheckConfig::default(),
         }
     }
 }
@@ -184,6 +228,15 @@ impl Config {
                         "posición del panel `{id}` inválida: se usa la por defecto"
                     )),
                 }
+            }
+        }
+        if let Some(v) = table.get("price_check").and_then(|p| p.get("copy_chord")) {
+            match v.as_str().and_then(CopyChord::parse) {
+                Some(c) => cfg.price_check.copy_chord = c,
+                None => warn.push(
+                    "`price_check.copy_chord` debe ser \"Ctrl+Alt+C\" o \"Ctrl+C\": se usa Ctrl+Alt+C"
+                        .to_owned(),
+                ),
             }
         }
         (cfg, warn)

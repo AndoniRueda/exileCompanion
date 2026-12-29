@@ -1,0 +1,9 @@
+Item Class: Skill Gems
+Rarity: Gem
+Uncut Skill Gem
+--------
+Level: 19
+--------
+Creates a Skill Gem or Level an existing gem to level 19
+--------
+Right Click to engrave a Skill Gem.

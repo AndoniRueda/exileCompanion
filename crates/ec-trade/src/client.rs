@@ -1,0 +1,528 @@
+//! Búsqueda + lectura de anuncios (research R4), con un limitador por política (R5).
+//!
+//! De cada anuncio se usan precio, moneda, fecha, el objeto y el nombre de cuenta del vendedor **solo para
+//! mostrarlo** en el panel (como en el trade). Nunca se guardan ni se registran en el log; el personaje y el
+//! mensaje de compra ni se leen.
+
+use serde_json::Value;
+
+use crate::http::Http;
+use crate::limiter::Limiter;
+use crate::query::Query;
+use crate::{SITE, TradeError, url_segment};
+
+/// Anuncios que se leen por búsqueda (una petición de lectura).
+pub const FETCH_COUNT: usize = 10;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listing {
+    pub amount: f64,
+    /// ID de la moneda del trade (`exalted`, `divine`, `chaos`, `aug`…).
+    pub currency: String,
+    /// Precio convertido a Exalted (`None` sin tasa conocida).
+    pub value_ex: Option<f64>,
+    /// Fecha ISO del anuncio.
+    pub indexed: Option<String>,
+    pub ilvl: Option<u32>,
+    pub quality: Option<i32>,
+    /// Cuenta del vendedor, solo para mostrarla.
+    pub account: Option<String>,
+    pub item: ListedItem,
+}
+
+/// Tipo de línea de un objeto anunciado, para colorearla como en el juego.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineKind {
+    Property,
+    Requirement,
+    Implicit,
+    Rune,
+    Enchant,
+    Explicit,
+    Crafted,
+    Fractured,
+    Desecrated,
+    Flag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedLine {
+    pub text: String,
+    pub kind: LineKind,
+    /// `P5` / `S2` si el trade lo indica.
+    pub tier: Option<String>,
+}
+
+/// Objeto anunciado, para verlo completo como en el juego.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListedItem {
+    pub name: String,
+    pub base: String,
+    /// 0 normal, 1 mágico, 2 raro, 3 único (`frameType` del trade).
+    pub frame: u8,
+    pub ilvl: Option<u32>,
+    pub icon: Option<String>,
+    pub sections: Vec<Vec<ListedLine>>,
+}
+
+fn prop_text(p: &Value) -> Option<String> {
+    let name = ec_items::strip_markup(p["name"].as_str()?);
+    let values: Vec<&str> = p["values"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v[0].as_str())
+        .collect();
+    Some(if values.is_empty() {
+        name
+    } else if p["displayMode"].as_u64() == Some(3) {
+        // `{0}` en el nombre se sustituye por los valores.
+        let mut t = name;
+        for (i, v) in values.iter().enumerate() {
+            t = t.replace(&format!("{{{i}}}"), v);
+        }
+        t
+    } else {
+        format!("{name}: {}", values.join(", "))
+    })
+}
+
+fn mod_lines(item: &Value, key: &str, kind: LineKind) -> Vec<ListedLine> {
+    item[key]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let (text, tier) = match m {
+                Value::String(s) => (s.clone(), None),
+                _ => (
+                    m["description"].as_str()?.to_owned(),
+                    m["mods"][0]["tier"].as_str().map(str::to_owned),
+                ),
+            };
+            Some(ListedLine {
+                text: ec_items::strip_markup(&text),
+                kind,
+                tier,
+            })
+        })
+        .collect()
+}
+
+fn listed_item(item: &Value) -> ListedItem {
+    let mut sections = Vec::new();
+    let props: Vec<ListedLine> = item["properties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(prop_text)
+        .map(|text| ListedLine {
+            text,
+            kind: LineKind::Property,
+            tier: None,
+        })
+        .collect();
+    if !props.is_empty() {
+        sections.push(props);
+    }
+    let reqs: Vec<String> = item["requirements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(prop_text)
+        .collect();
+    if !reqs.is_empty() {
+        sections.push(vec![ListedLine {
+            text: format!("Requires {}", reqs.join(", ")),
+            kind: LineKind::Requirement,
+            tier: None,
+        }]);
+    }
+    for (key, kind) in [
+        ("enchantMods", LineKind::Enchant),
+        ("runeMods", LineKind::Rune),
+        ("implicitMods", LineKind::Implicit),
+    ] {
+        let lines = mod_lines(item, key, kind);
+        if !lines.is_empty() {
+            sections.push(lines);
+        }
+    }
+    let mut explicit = mod_lines(item, "fracturedMods", LineKind::Fractured);
+    explicit.extend(mod_lines(item, "explicitMods", LineKind::Explicit));
+    explicit.extend(mod_lines(item, "desecratedMods", LineKind::Desecrated));
+    explicit.extend(mod_lines(item, "craftedMods", LineKind::Crafted));
+    if !explicit.is_empty() {
+        sections.push(explicit);
+    }
+    let mut flags = Vec::new();
+    if item["corrupted"].as_bool() == Some(true) {
+        flags.push(ListedLine {
+            text: "Corrupted".into(),
+            kind: LineKind::Flag,
+            tier: None,
+        });
+    }
+    if !flags.is_empty() {
+        sections.push(flags);
+    }
+    ListedItem {
+        name: item["name"].as_str().unwrap_or_default().to_owned(),
+        base: item["typeLine"].as_str().unwrap_or_default().to_owned(),
+        frame: item["frameType"]
+            .as_u64()
+            .and_then(|f| u8::try_from(f).ok())
+            .unwrap_or(0),
+        ilvl: item["ilvl"].as_u64().and_then(|n| u32::try_from(n).ok()),
+        icon: item["icon"].as_str().map(str::to_owned),
+        sections,
+    }
+}
+
+fn quality(item: &Value) -> Option<i32> {
+    item["properties"].as_array()?.iter().find_map(|p| {
+        if !p["name"].as_str()?.contains("Quality") {
+            return None;
+        }
+        let v = p["values"][0][0].as_str()?;
+        v.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()
+    })
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchResult {
+    pub id: String,
+    pub total: u32,
+    pub listings: Vec<Listing>,
+    pub link: String,
+}
+
+pub struct Client<H: Http> {
+    http: H,
+    search: Limiter,
+    fetch: Limiter,
+}
+
+/// Lee los anuncios de la respuesta de lectura. `rate(moneda)` = Exalted por unidad.
+pub fn parse_fetch(body: &str, rate: &dyn Fn(&str) -> Option<f64>) -> Result<Vec<Listing>, TradeError> {
+    let v: Value = serde_json::from_str(body).map_err(|e| TradeError::Format(e.to_string()))?;
+    let results = v["result"]
+        .as_array()
+        .ok_or_else(|| TradeError::Format("sin result".into()))?;
+    Ok(results
+        .iter()
+        .filter_map(|r| {
+            let price = &r["listing"]["price"];
+            let amount = price["amount"].as_f64().filter(|a| *a > 0.0)?;
+            let currency = price["currency"].as_str()?.to_owned();
+            Some(Listing {
+                value_ex: rate(&currency).map(|x| x * amount),
+                amount,
+                currency,
+                indexed: r["listing"]["indexed"].as_str().map(str::to_owned),
+                ilvl: r["item"]["ilvl"].as_u64().and_then(|n| u32::try_from(n).ok()),
+                quality: quality(&r["item"]),
+                account: r["listing"]["account"]["name"].as_str().map(str::to_owned),
+                item: listed_item(&r["item"]),
+            })
+        })
+        .collect())
+}
+
+impl<H: Http> Client<H> {
+    pub fn new(http: H) -> Self {
+        Self {
+            http,
+            search: Limiter::new(),
+            fetch: Limiter::new(),
+        }
+    }
+
+    /// Restaura bloqueos guardados (para que reiniciar la app no los salte).
+    pub fn restore_blocks(&mut self, search_until: u64, fetch_until: u64) {
+        self.search.restore_block(search_until);
+        self.fetch.restore_block(fetch_until);
+    }
+
+    #[must_use]
+    pub fn blocks(&self) -> (u64, u64) {
+        (self.search.blocked_until(), self.fetch.blocked_until())
+    }
+
+    /// Datos del trade (stats y bases): de disco si son recientes; si no, se descargan **por el limitador
+    /// de lecturas** (respeta `Retry-After` y el bloqueo guardado, como las búsquedas).
+    pub fn trade_data(&mut self, dir: &std::path::Path, now: u64) -> Result<crate::TradeData, TradeError> {
+        let http = &self.http;
+        let lim = &mut self.fetch;
+        crate::TradeData::load_with(dir, &mut |url| {
+            lim.check(now).map_err(TradeError::Wait)?;
+            lim.record(now);
+            let r = http.get(url).map_err(|_| TradeError::Network)?;
+            if let Some(block) = lim.update(&r, now)
+                && r.status == 429
+            {
+                return Err(TradeError::Wait(block));
+            }
+            if r.status == 200 {
+                Ok(r.body)
+            } else {
+                Err(TradeError::Http(r.status))
+            }
+        })
+    }
+
+    /// Segundos de espera si ahora no se puede buscar (sin enviar nada).
+    pub fn wait_needed(&mut self, now: u64) -> Option<u64> {
+        let s = self.search.check(now).err();
+        let f = self.fetch.check(now).err();
+        s.max(f)
+    }
+
+    /// Una búsqueda y una lectura de los `FETCH_COUNT` más baratos. No envía nada si un límite lo impide.
+    pub fn search(
+        &mut self,
+        q: &Query,
+        now: u64,
+        rate: &dyn Fn(&str) -> Option<f64>,
+    ) -> Result<SearchResult, TradeError> {
+        if let Some(w) = self.wait_needed(now) {
+            return Err(TradeError::Wait(w));
+        }
+        let started = std::time::Instant::now();
+        self.search.record(now);
+        let resp = self
+            .http
+            .post_json(&q.search_url(), &q.to_json())
+            .map_err(|_| TradeError::Network)?;
+        if let Some(block) = self.search.update(&resp, now)
+            && resp.status == 429
+        {
+            return Err(TradeError::Wait(block));
+        }
+        if resp.status != 200 {
+            return Err(TradeError::Http(resp.status));
+        }
+        let v: Value = serde_json::from_str(&resp.body).map_err(|e| TradeError::Format(e.to_string()))?;
+        let id = v["id"]
+            .as_str()
+            .ok_or_else(|| TradeError::Format("sin id".into()))?
+            .to_owned();
+        let total = v["total"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let ids: Vec<&str> = v["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(FETCH_COUNT)
+            .collect();
+        let link = q.link(&id);
+        if ids.is_empty() {
+            return Ok(SearchResult {
+                id,
+                total,
+                listings: Vec::new(),
+                link,
+            });
+        }
+        // Reloj fresco para la lectura: la búsqueda puede haber tardado varios segundos.
+        let now = now + started.elapsed().as_secs();
+        if let Err(w) = self.fetch.check(now) {
+            return Err(TradeError::Wait(w));
+        }
+        self.fetch.record(now);
+        let ids: Vec<String> = ids.iter().map(|s| url_segment(s)).collect();
+        let url = format!(
+            "{SITE}/api/trade2/fetch/{}?query={}&realm=poe2",
+            ids.join(","),
+            url_segment(&id)
+        );
+        let resp = self.http.get(&url).map_err(|_| TradeError::Network)?;
+        if let Some(block) = self.fetch.update(&resp, now)
+            && resp.status == 429
+        {
+            return Err(TradeError::Wait(block));
+        }
+        if resp.status != 200 {
+            return Err(TradeError::Http(resp.status));
+        }
+        Ok(SearchResult {
+            listings: parse_fetch(&resp.body, rate)?,
+            id,
+            total,
+            link,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::{NetError, Response};
+    use crate::query::{Mode, build_query};
+    use std::sync::Mutex;
+
+    const FETCH: &str = include_str!("../tests/fixtures/fetch_anon.json");
+
+    struct Fake {
+        calls: Mutex<Vec<String>>,
+        search_status: u16,
+    }
+
+    impl Http for Fake {
+        fn get(&self, url: &str) -> Result<Response, NetError> {
+            self.calls.lock().unwrap().push(format!("GET {url}"));
+            Ok(Response {
+                status: 200,
+                headers: vec![
+                    ("x-rate-limit-ip".into(), "12:4:10,16:12:300".into()),
+                    ("x-rate-limit-ip-state".into(), "1:4:0,1:12:0".into()),
+                ],
+                body: FETCH.into(),
+            })
+        }
+        fn post_json(&self, url: &str, _body: &str) -> Result<Response, NetError> {
+            self.calls.lock().unwrap().push(format!("POST {url}"));
+            let mut headers = vec![
+                ("x-rate-limit-ip".into(), "5:10:60,15:60:300".into()),
+                ("x-rate-limit-ip-state".into(), "1:10:0,1:60:0".into()),
+            ];
+            if self.search_status == 429 {
+                headers.push(("retry-after".into(), "60".into()));
+            }
+            Ok(Response {
+                status: self.search_status,
+                headers,
+                body: r#"{"id":"Q1","complexity":4,"result":["a","b","c"],"total":6338}"#.into(),
+            })
+        }
+    }
+
+    fn query() -> Query {
+        let index = crate::data::StatIndex::from_json(
+            r##"{"result":[{"id":"explicit","entries":[{"id":"explicit.x","text":"# to maximum Life","type":"explicit"}]}]}"##,
+        )
+        .unwrap();
+        let t = std::fs::read_to_string(format!(
+            "{}/../ec-items/tests/fixtures/rare_ring.txt",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        build_query(
+            &ec_items::parse(&t).unwrap(),
+            &index,
+            "Conquerors of Wraeclast",
+            Mode::Quick,
+        )
+    }
+
+    fn rate(c: &str) -> Option<f64> {
+        match c {
+            "exalted" => Some(1.0),
+            "aug" => Some(0.05),
+            "divine" => Some(350.0),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn search_then_fetch_without_account_data() {
+        let mut c = Client::new(Fake {
+            calls: Mutex::default(),
+            search_status: 200,
+        });
+        let r = c.search(&query(), 1000, &rate).unwrap();
+        assert_eq!(r.total, 6338);
+        assert_eq!(
+            r.link,
+            "https://www.pathofexile.com/trade2/search/poe2/Conquerors%20of%20Wraeclast/Q1"
+        );
+        assert_eq!(r.listings.len(), 10);
+        assert_eq!(r.listings[0].currency, "aug");
+        assert!((r.listings[0].value_ex.unwrap() - 0.1).abs() < 1e-9);
+        let calls = c.http.calls.lock().unwrap();
+        assert!(calls[0].starts_with("POST https://www.pathofexile.com/api/trade2/search/poe2/"));
+        assert!(
+            calls[1]
+                .starts_with("GET https://www.pathofexile.com/api/trade2/fetch/a,b,c?query=Q1&realm=poe2")
+        );
+        let dbg = format!("{:?}", r.listings);
+        assert!(
+            !dbg.contains("Char0") && !dbg.contains('@'),
+            "ni personaje ni mensaje de compra"
+        );
+        assert_eq!(r.listings[0].account.as_deref(), Some("Seller#1000"));
+        let item = &r.listings[0].item;
+        assert_eq!(item.frame, 2);
+        assert!(
+            item.sections
+                .iter()
+                .flatten()
+                .any(|l| l.kind == LineKind::Explicit && l.tier.is_some())
+        );
+        assert!(item.sections.iter().flatten().all(|l| !l.text.contains('[')));
+    }
+
+    #[test]
+    fn rate_limit_blocks_without_sending() {
+        let mut c = Client::new(Fake {
+            calls: Mutex::default(),
+            search_status: 429,
+        });
+        assert_eq!(c.search(&query(), 1000, &rate), Err(TradeError::Wait(60)));
+        assert_eq!(c.search(&query(), 1010, &rate), Err(TradeError::Wait(50)));
+        assert_eq!(c.http.calls.lock().unwrap().len(), 1, "la segunda no se envía");
+        assert_eq!(c.blocks().0, 1060);
+    }
+
+    struct Blocked(Mutex<u32>);
+
+    impl Http for Blocked {
+        fn get(&self, _url: &str) -> Result<Response, NetError> {
+            *self.0.lock().unwrap() += 1;
+            Ok(Response {
+                status: 429,
+                headers: vec![("retry-after".into(), "120".into())],
+                body: String::new(),
+            })
+        }
+        fn post_json(&self, _url: &str, _body: &str) -> Result<Response, NetError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn trade_data_download_respects_retry_after() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c = Client::new(Blocked(Mutex::new(0)));
+        assert_eq!(c.trade_data(tmp.path(), 1000).err(), Some(TradeError::Wait(120)));
+        assert_eq!(c.trade_data(tmp.path(), 1050).err(), Some(TradeError::Wait(70)));
+        assert_eq!(
+            *c.http.0.lock().unwrap(),
+            1,
+            "durante el bloqueo no se envía nada"
+        );
+        assert_eq!(c.blocks().1, 1120, "el bloqueo queda para guardarlo");
+    }
+
+    #[test]
+    fn many_quick_searches_respect_the_margin() {
+        let mut c = Client::new(Fake {
+            calls: Mutex::default(),
+            search_status: 200,
+        });
+        let mut ok = 0;
+        let mut waited = 0;
+        for i in 0..10 {
+            match c.search(&query(), 1000 + i, &rate) {
+                Ok(_) => ok += 1,
+                Err(TradeError::Wait(_)) => waited += 1,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert_eq!(ok, 4, "5 por 10 s menos 1 de margen");
+        assert_eq!(waited, 6);
+    }
+}

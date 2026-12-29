@@ -17,6 +17,9 @@ pub struct Hotkeys {
     map: Arc<Mutex<HashMap<u32, ActionId>>>,
     bindings: Vec<(HotKey, ActionId, Chord)>,
     active: bool,
+    /// Esc temporal mientras el panel del price check está abierto (spec 003 FR-009).
+    escape: Option<HotKey>,
+    escape_action: Option<ActionId>,
     /// Atajos que Windows rechazó (los tiene otra aplicación).
     pub failed: Vec<String>,
 }
@@ -39,6 +42,8 @@ impl Hotkeys {
             map,
             bindings: Vec::new(),
             active: false,
+            escape: None,
+            escape_action: None,
             failed: Vec::new(),
         })
     }
@@ -51,8 +56,41 @@ impl Hotkeys {
         if let Ok(mut m) = self.map.lock() {
             m.clear();
             m.extend(self.bindings.iter().map(|(hk, a, _)| (hk.id(), *a)));
+            // El Esc temporal sigue registrado: que no pierda su acción al reasignar los atajos.
+            if let (Some(hk), Some(action)) = (self.escape, self.escape_action) {
+                m.insert(hk.id(), action);
+            }
         }
         self.set_active(was_active);
+    }
+
+    /// Registra (`true`) o libera (`false`) `Esc` como atajo de `action`. Mientras está registrado, ese Esc no
+    /// llega al juego (cierra el panel en lugar de abrir el menú del juego).
+    pub fn set_escape(&mut self, on: bool, action: ActionId) {
+        match (on, self.escape) {
+            (true, None) => {
+                let hk = HotKey::new(None, Code::Escape);
+                match self.manager.register(hk) {
+                    Ok(()) => {
+                        if let Ok(mut m) = self.map.lock() {
+                            m.insert(hk.id(), action);
+                        }
+                        self.escape = Some(hk);
+                        self.escape_action = Some(action);
+                    }
+                    Err(e) => tracing::warn!(%e, "no se pudo registrar Esc"),
+                }
+            }
+            (false, Some(hk)) => {
+                let _ = self.manager.unregister(hk);
+                if let Ok(mut m) = self.map.lock() {
+                    m.remove(&hk.id());
+                }
+                self.escape = None;
+                self.escape_action = None;
+            }
+            _ => {}
+        }
     }
 
     /// Registra (`true`) o desregistra (`false`) todos los atajos.

@@ -6,6 +6,10 @@ use ec_core::hotkeys::{ActionRegistry, ActionSpec};
 pub const OVERLAY_TOGGLE: ActionId = ActionId("overlay.toggle");
 pub const WINDOW_SHOW: ActionId = ActionId("window.show");
 pub const DEMO_PANEL: ActionId = ActionId("overlay.demo_panel");
+/// Price check del objeto bajo el cursor (spec 003).
+pub const PRICE_CHECK: ActionId = ActionId("pricecheck.run");
+/// Esc mientras el panel del price check está abierto (atajo temporal, sin configuración).
+pub const PRICE_CHECK_CLOSE: ActionId = ActionId("pricecheck.close");
 /// Solo desde el menú del icono junto al reloj; no admite atajo.
 pub const QUIT: ActionId = ActionId("app.quit");
 
@@ -28,6 +32,12 @@ pub fn registry() -> ActionRegistry {
         label_es: "Panel interactivo de prueba",
         default_chord: Some("Alt+Shift+P"),
         opens_panel: true,
+    });
+    r.register(ActionSpec {
+        id: PRICE_CHECK,
+        label_es: "Price check del objeto bajo el cursor",
+        default_chord: Some("Alt+D"),
+        opens_panel: false,
     });
     r
 }

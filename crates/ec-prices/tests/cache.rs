@@ -397,3 +397,35 @@ fn v0_database_is_migrated() {
     // Reabrir no vuelve a migrar ni falla.
     assert!(Cache::open(&path).is_ok());
 }
+
+#[test]
+fn price_check_history_is_local_per_base_and_pruned() {
+    use ec_prices::cache::CheckRecord;
+    let (_d, c) = open();
+    let rec = |base: &str, at: i64, v: f64| CheckRecord {
+        league: "L".into(),
+        base: base.into(),
+        rarity: "Rare".into(),
+        mode: "Quick".into(),
+        value_ex: Some(v),
+        min_ex: Some(v / 2.0),
+        max_ex: Some(v * 2.0),
+        reliability: Some("Media".into()),
+        total: 12,
+        at: Timestamp(at),
+    };
+    let now = 1_800_000_000;
+    c.record_check(&rec("Gold Ring", now - 100 * 86_400, 1.0))
+        .unwrap();
+    c.record_check(&rec("Gold Ring", now - 3600, 4.0)).unwrap();
+    c.record_check(&rec("Ruby Ring", now - 60, 9.0)).unwrap();
+    c.record_check(&rec("Gold Ring", now, 5.0)).unwrap();
+    let h = c.check_history("L", "Gold Ring", 10).unwrap();
+    let values: Vec<Option<f64>> = h.iter().map(|r| r.value_ex).collect();
+    assert_eq!(
+        values,
+        vec![Some(5.0), Some(4.0)],
+        "más reciente primero; lo de hace 100 días se borra"
+    );
+    assert_eq!(c.check_history("Other", "Gold Ring", 10).unwrap(), vec![]);
+}

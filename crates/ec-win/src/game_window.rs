@@ -94,6 +94,14 @@ pub fn find_poe2() -> Option<HWND> {
     (!hwnd.is_invalid()).then_some(hwnd)
 }
 
+/// ¿Está `PoE2` en primer plano ahora mismo? (el price check solo copia si lo está, spec 003 FR-002).
+#[must_use]
+pub fn poe2_is_foreground() -> bool {
+    // SAFETY: sin precondiciones; devuelve un HWND (posiblemente nulo).
+    let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    find_poe2().is_some_and(|g| g == fg)
+}
+
 /// Fija el primer plano en `hwnd` (devolver el foco al juego al cerrar un panel, FR-003a).
 pub fn focus(hwnd: HWND) {
     // SAFETY: la API tolera hwnd inválidos.

@@ -3,15 +3,19 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod fonts;
 mod hotkeys;
 mod icons;
 mod main_window;
 mod overlay;
 mod panel;
+mod pricecheck;
+mod pricecheck_panel;
 mod prices_view;
 mod state;
 mod tray;
 
+use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
 
 use ec_core::config::Config;
@@ -26,6 +30,8 @@ use eframe::egui::{self, ViewportBuilder, ViewportCommand};
 
 use main_window::{MainWindow, UiCommand, View};
 use panel::{Panel, PanelOutcome};
+use pricecheck::{CopyError, Reply, TradeRequest, Worker};
+use pricecheck_panel::{Currencies, Currency, PanelAction, PriceCheckPanel, View as PcView};
 use state::AppState;
 
 struct Args {
@@ -70,6 +76,15 @@ struct App {
     registry: ActionRegistry,
     hotkeys: Option<hotkeys::Hotkeys>,
     panel: Panel,
+    /// Price check (spec 003): hilo de trabajo y panel junto al cursor.
+    pricecheck: Option<Worker>,
+    pc_panel: PriceCheckPanel,
+    /// Tasas de cambio memorizadas para el panel: (momento, moneda → Exalted).
+    rates: (f64, Currencies),
+    /// Número de la última petición al trade (para ignorar respuestas atrasadas).
+    pc_seq: u64,
+    /// Reposo: desde cuándo (s, reloj de egui) no hay ventana principal ni panel; `None` = recortado o activo.
+    idle_since: Option<f64>,
     refresher: Option<Refresher>,
     /// Conexión de solo lectura de la UI a la caché (la escritura es del hilo de refresco).
     cache: Option<Cache>,
@@ -96,6 +111,8 @@ impl App {
                     );
                 }
                 AppEvent::Action(a) if *a == actions::QUIT => self.quit(ctx),
+                AppEvent::Action(a) if *a == actions::PRICE_CHECK => self.on_price_check(),
+                AppEvent::Action(a) if *a == actions::PRICE_CHECK_CLOSE => self.close_price_check(),
                 _ => {}
             }
             let before = (
@@ -112,9 +129,16 @@ impl App {
             }
             if t.close_panel {
                 self.close_panel(false);
+                // El panel del price check NO se cierra al perder el juego el foco (p. ej. al abrir los
+                // recortes de Windows): sigue igual hasta Esc, el atajo o alejar el ratón dentro del juego.
             }
             if let Some(h) = &mut self.hotkeys {
                 h.set_active(self.state.game.hotkeys_active());
+                // Esc solo se captura con el juego delante: fuera de él, Esc es de la otra aplicación.
+                h.set_escape(
+                    self.pc_panel.is_open() && self.state.game.hotkeys_active(),
+                    actions::PRICE_CHECK_CLOSE,
+                );
             }
             if t.game_started {
                 tracing::info!("juego en marcha");
@@ -179,6 +203,286 @@ impl App {
         self.state.game.panel_open = false;
         if refocus_game && let Some(hwnd) = ec_win::game_window::find_poe2() {
             ec_win::game_window::focus(hwnd);
+        }
+    }
+
+    /// Atajo de price check: cierra el panel si está abierto; si no, pide la copia del objeto (FR-001/FR-002).
+    fn on_price_check(&mut self) {
+        if self.pc_panel.is_open() {
+            self.close_price_check();
+            return;
+        }
+        if !self.state.game.hotkeys_active() {
+            return;
+        }
+        if let Some(w) = &self.pricecheck {
+            w.copy(self.config.price_check.copy_chord.chord());
+        }
+    }
+
+    fn close_price_check(&mut self) {
+        if !self.pc_panel.is_open() {
+            return;
+        }
+        let refocus = self.pc_panel.had_focus;
+        self.pc_panel.close();
+        // Hace falta un pase de ui() para que la ventana del panel desaparezca (también con la principal oculta).
+        self.paint_while_hidden = true;
+        self.pc_panel.had_focus = false;
+        self.state.game.panel_open = self.panel.is_open();
+        if let Some(h) = &mut self.hotkeys {
+            h.set_escape(false, actions::PRICE_CHECK_CLOSE);
+        }
+        if refocus && let Some(hwnd) = ec_win::game_window::find_poe2() {
+            ec_win::game_window::focus(hwnd);
+        }
+    }
+
+    fn open_price_check(&mut self, view: PcView, now: f64, auto_close: bool) {
+        let anchor = ec_win::input::cursor_pos().unwrap_or((0, 0));
+        self.pc_panel.open(view, anchor, auto_close.then_some(now + 2.0));
+        self.state.game.panel_open = true;
+        let active = self.state.game.hotkeys_active();
+        if let Some(h) = &mut self.hotkeys {
+            h.set_escape(active, actions::PRICE_CHECK_CLOSE);
+        }
+    }
+
+    /// Monedas del trade (ids de poe.ninja Currency): Exalted por unidad e icono. Se recalculan como mucho
+    /// cada 30 s (no en cada frame).
+    fn currencies(&mut self) -> Currencies {
+        let now = Self::rates_clock();
+        if self.rates.1.is_empty() || now - self.rates.0 > 30.0 {
+            let list = match (self.cache.as_ref(), self.config.league.as_deref()) {
+                (Some(cache), Some(league)) => cache
+                    .all_prices(league, time::Timestamp::now())
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let map = list
+                .into_iter()
+                .filter(|p| p.category == "Currency")
+                .map(|p| {
+                    let c = Currency {
+                        ex: p.value_exalted(),
+                        icon: p.icon_url.clone(),
+                    };
+                    (p.item_id, c)
+                })
+                .collect();
+            self.rates = (now, map);
+        }
+        self.rates.1.clone()
+    }
+
+    /// Exalted por unidad de cada moneda (lo que necesita el hilo del trade).
+    fn currency_rates(&mut self) -> HashMap<String, f64> {
+        let mut r: HashMap<String, f64> = self.currencies().into_iter().map(|(k, c)| (k, c.ex)).collect();
+        // Aunque la caché esté vacía, un precio en Exalted se puede convertir siempre.
+        r.insert("exalted".into(), 1.0);
+        r
+    }
+
+    fn rates_clock() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64())
+    }
+
+    /// Tras 60 s sin ventana principal ni panel del price check, devuelve a Windows la memoria que no se
+    /// usa (una vez por periodo de reposo). Con la app en uso no se toca.
+    fn maybe_trim_memory(&mut self, ctx: &egui::Context, now: f64) {
+        const IDLE: f64 = 60.0;
+        let busy = !self.main_hidden || self.pc_panel.is_open() || self.panel.is_open();
+        if busy {
+            self.idle_since = Some(now);
+            return;
+        }
+        match self.idle_since {
+            Some(t) if now - t >= IDLE => {
+                ec_win::memory::trim_working_set();
+                tracing::debug!("memoria recortada (reposo)");
+                self.idle_since = None;
+            }
+            Some(t) => ctx.request_repaint_after(std::time::Duration::from_secs_f64(IDLE - (now - t) + 0.5)),
+            None => {}
+        }
+    }
+
+    fn handle_pricecheck_replies(&mut self, now: f64) {
+        let mut replies = Vec::new();
+        if let Some(w) = &self.pricecheck {
+            while let Some(r) = w.try_recv() {
+                replies.push(r);
+            }
+        }
+        for r in replies {
+            match r {
+                Reply::Copied(Ok(item)) => self.on_item(*item, now),
+                Reply::Copied(Err(CopyError::NoItem)) => {
+                    self.open_price_check(
+                        PcView::Message {
+                            text: "No hay ningún objeto bajo el cursor.".into(),
+                            link: None,
+                        },
+                        now,
+                        true,
+                    );
+                }
+                Reply::Copied(Err(CopyError::NotAnItem)) => {
+                    self.open_price_check(
+                        PcView::Message {
+                            text: "Objeto no reconocido.".into(),
+                            link: None,
+                        },
+                        now,
+                        true,
+                    );
+                }
+                Reply::Copied(Err(CopyError::NotForeground)) => {}
+                Reply::Copied(Err(CopyError::Send(e))) => {
+                    tracing::warn!(%e, "price check: no se pudo copiar");
+                }
+                Reply::Query(seq, q) => {
+                    if seq == self.pc_seq
+                        && let Some(PcView::Trade { query, .. }) = &mut self.pc_panel.view
+                    {
+                        *query = Some(q);
+                    }
+                }
+                Reply::Failed(seq, e) => {
+                    if seq == self.pc_seq
+                        && let Some(PcView::Trade {
+                            result, searching, ..
+                        }) = &mut self.pc_panel.view
+                    {
+                        *result = Some(Err(e));
+                        *searching = false;
+                    }
+                }
+                // Resultados atrasados (de una búsqueda ya sustituida por otra): se ignoran.
+                Reply::Result(seq, _, _) if seq != self.pc_seq => {}
+                Reply::Result(_, sent, res) => {
+                    let league = self.config.league.clone().unwrap_or_default();
+                    if let Some(PcView::Trade {
+                        item,
+                        result,
+                        searching,
+                        history,
+                        ..
+                    }) = &mut self.pc_panel.view
+                    {
+                        // Historial local de tus tasaciones (solo el resultado, sin datos de otros jugadores).
+                        if let (Ok(r), Some(cache)) = (&res, self.cache.as_ref()) {
+                            let prices: Vec<Option<f64>> = r.listings.iter().map(|l| l.value_ex).collect();
+                            let est = ec_trade::estimate(&prices);
+                            let rec = ec_prices::cache::CheckRecord {
+                                league: league.clone(),
+                                // La búsqueda que produjo el resultado (base ya resuelta en los mágicos).
+                                base: sent.base.clone(),
+                                rarity: format!("{:?}", item.rarity),
+                                mode: format!("{:?}", sent.mode),
+                                value_ex: est.map(|e| e.value_ex),
+                                min_ex: est.map(|e| e.min_ex),
+                                max_ex: est.map(|e| e.max_ex),
+                                reliability: est.map(|e| e.reliability.label_es().to_owned()),
+                                total: r.total,
+                                at: time::Timestamp::now(),
+                            };
+                            // Solo las tasaciones con precio: las búsquedas sin anuncios no dicen nada del valor.
+                            if rec.value_ex.is_some()
+                                && let Err(e) = cache.record_check(&rec)
+                            {
+                                tracing::warn!(%e, "no se pudo guardar el historial del price check");
+                            }
+                            *history = cache.check_history(&league, &sent.base, 5).unwrap_or_default();
+                        }
+                        *result = Some(res);
+                        *searching = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Objeto copiado: caché si es intercambiable (FR-005); trade si es único o raro (FR-006).
+    fn on_item(&mut self, item: ec_items::Item, now: f64) {
+        let Some(league) = self.config.league.clone() else {
+            self.open_price_check(
+                PcView::Message {
+                    text: "Aún no hay liga: abre el juego o elige la liga en Ajustes.".into(),
+                    link: None,
+                },
+                now,
+                true,
+            );
+            return;
+        };
+        let cached = self
+            .cache
+            .as_ref()
+            .and_then(|c| {
+                c.lookup(&league, &item.base, time::Timestamp::now())
+                    .ok()
+                    .flatten()
+            })
+            .filter(|_| item.rarity != ec_items::Rarity::Unique && item.rarity != ec_items::Rarity::Rare);
+        if let Some(price) = cached {
+            tracing::info!(objeto = %price.name, "price check: precio de la caché");
+            self.open_price_check(
+                PcView::Exchange {
+                    price: Box::new(price),
+                    stack: item.stack,
+                },
+                now,
+                false,
+            );
+            return;
+        }
+        if matches!(
+            item.rarity,
+            ec_items::Rarity::Unique
+                | ec_items::Rarity::Rare
+                | ec_items::Rarity::Magic
+                | ec_items::Rarity::Normal
+        ) && !item.unidentified
+        {
+            let history = self
+                .cache
+                .as_ref()
+                .and_then(|c| c.check_history(&league, &item.base, 5).ok())
+                .unwrap_or_default();
+            let rates = self.currency_rates();
+            self.pc_seq += 1;
+            if let Some(w) = &self.pricecheck {
+                w.trade(TradeRequest::Price {
+                    seq: self.pc_seq,
+                    item: Box::new(item.clone()),
+                    league,
+                    rates,
+                });
+            }
+            self.open_price_check(
+                PcView::Trade {
+                    item: Box::new(item),
+                    query: None,
+                    result: None,
+                    searching: true,
+                    history,
+                },
+                now,
+                false,
+            );
+        } else {
+            let link = ec_trade::Query::by_type(&league, &item.base).inline_link();
+            self.open_price_check(
+                PcView::Message {
+                    text: format!("{}: sin precio en poe.ninja ni poe2scout.", item.base),
+                    link: Some(link),
+                },
+                now,
+                false,
+            );
         }
     }
 
@@ -275,6 +579,10 @@ impl App {
                     self.save_config();
                 }
             }
+            UiCommand::SetCopyChord(c) => {
+                self.config.price_check.copy_chord = c;
+                self.save_config();
+            }
             UiCommand::SetAutostart(on) => {
                 let result = std::env::current_exe()
                     .map_err(|e| e.to_string())
@@ -326,9 +634,15 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
         self.drain_events(ctx);
+        // Las respuestas del price check llegan aunque la ventana principal esté oculta.
+        let now = ctx.input(|i| i.time);
+        self.handle_pricecheck_replies(now);
         // Con la ventana oculta eframe no llama a ui(); lo pedimos solo cuando hay algo nuevo que pintar
-        // (pedirlo siempre provoca un bucle de repintado a ~9 fps).
-        if self.main_hidden && std::mem::take(&mut self.paint_while_hidden) {
+        // (pedirlo siempre provoca un bucle de repintado a ~9 fps). Con el panel del price check abierto
+        // sí hace falta en cada frame (se redibuja cada 100 ms solo mientras está abierto).
+        let pc_open = self.pc_panel.is_open();
+        self.maybe_trim_memory(ctx, now);
+        if self.main_hidden && (std::mem::take(&mut self.paint_while_hidden) || pc_open) {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
     }
@@ -391,6 +705,45 @@ impl eframe::App for App {
             &info,
         );
 
+        // Siempre: con el panel cerrado mantiene sus ventanas ocultas (no se destruyen).
+        {
+            let rates = if self.pc_panel.is_open() {
+                self.currencies()
+            } else {
+                Currencies::new()
+            };
+            let acts = self
+                .pc_panel
+                .show(&ctx, &self.state.game, self.config.reference_currency, &rates);
+            for a in acts {
+                match a {
+                    PanelAction::Close => self.close_price_check(),
+                    PanelAction::Open(url) => {
+                        if let Err(e) = ec_win::shell::open_trade_url(&url) {
+                            tracing::warn!(%e, "no se pudo abrir el navegador");
+                        }
+                    }
+                    PanelAction::Search(q) => {
+                        if let Some(PcView::Trade { searching, query, .. }) = &mut self.pc_panel.view {
+                            *searching = true;
+                            // El panel muestra la búsqueda que se lanza (p. ej. la ampliada).
+                            *query = Some(q.clone());
+                        }
+                        self.pc_panel.reset_edits();
+                        let rates = self.currency_rates();
+                        self.pc_seq += 1;
+                        if let Some(w) = &self.pricecheck {
+                            w.trade(TradeRequest::Search {
+                                seq: self.pc_seq,
+                                query: q,
+                                rates,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         if self.panel.show(&ctx, &self.state.game) == PanelOutcome::ClosedByUser {
             self.state.game.panel_open = false;
             if let Some(hwnd) = ec_win::game_window::find_poe2() {
@@ -401,6 +754,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.window.icons.shutdown();
+        self.pc_panel.shutdown();
         self.save_config();
         tracing::info!("salida");
     }
@@ -516,6 +870,16 @@ fn main() -> eframe::Result {
             let icon_ctx = cc.egui_ctx.clone();
             let icon_service =
                 ec_icons::IconService::new(paths.icons_dir(), move || icon_ctx.request_repaint());
+            // Versalitas del juego en el panel del price check (si el usuario tiene la fuente).
+            fonts::install(&cc.egui_ctx, &paths.config_dir.join("fonts"));
+            let pc_ctx = cc.egui_ctx.clone();
+            let samples = cfg!(debug_assertions).then(|| paths.data_dir.join("samples"));
+            let pricecheck = Worker::spawn(paths.data_dir.join("trade"), samples, move || {
+                pc_ctx.request_repaint();
+            });
+            let pc_icon_ctx = cc.egui_ctx.clone();
+            let pc_icons =
+                ec_icons::IconService::new(paths.icons_dir(), move || pc_icon_ctx.request_repaint());
             let mut app = App {
                 paths,
                 config,
@@ -535,6 +899,12 @@ fn main() -> eframe::Result {
                 registry,
                 hotkeys,
                 panel: Panel::default(),
+                pricecheck,
+                pc_panel: PriceCheckPanel::new(icons::IconTextures::new(Some(pc_icons))),
+                rates: (0.0, HashMap::new()),
+                pc_seq: 0,
+                // Recién arrancada y oculta también cuenta como reposo.
+                idle_since: Some(0.0),
                 refresher,
                 cache,
                 last_fetch: None,

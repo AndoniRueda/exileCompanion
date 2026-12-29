@@ -72,3 +72,24 @@ fn roundtrip_save_load() {
     assert_eq!(loaded, cfg);
     assert!(!path.with_extension("toml.tmp").exists());
 }
+
+#[test]
+fn price_check_copy_chord() {
+    use ec_core::config::CopyChord;
+    let (c, w) = Config::parse("");
+    assert_eq!(c.price_check.copy_chord, CopyChord::Advanced);
+    assert_eq!(c.hotkeys.get("pricecheck.run").map(String::as_str), Some("Alt+D"));
+    assert_eq!(w, [] as [String; 0]);
+    let (c, w) = Config::parse("[price_check]\ncopy_chord = \"ctrl + c\"\n");
+    assert_eq!(c.price_check.copy_chord, CopyChord::Plain);
+    assert_eq!(w, [] as [String; 0]);
+    let (c, w) = Config::parse("[price_check]\ncopy_chord = \"Ctrl+V\"\n");
+    assert_eq!(c.price_check.copy_chord, CopyChord::Advanced);
+    assert_eq!(w.len(), 1);
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    c.save(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("copy_chord = \"Ctrl+Alt+C\""), "{text}");
+    assert_eq!(CopyChord::Plain.chord().to_string(), "Ctrl+C");
+}

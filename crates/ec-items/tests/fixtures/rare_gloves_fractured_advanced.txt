@@ -1,0 +1,33 @@
+Item Class: Gloves
+Rarity: Rare
+Loath Clutches
+Runeforged Moulded Mitts
+--------
+Quality: +20% (augmented)
+Armour: 241 (augmented)
+Runic Ward: 26 (augmented)
+--------
+Requires: Level 33, 42 Str
+--------
+Sockets: S 
+--------
+Item Level: 43
+--------
++18% to Fire Resistance (rune)
+--------
+{ Fractured Prefix Modifier "Oyster's" (Tier: 6) — Life, Armour }
+12(6-13)% increased Armour
++8(7-10) to maximum Life
+{ Prefix Modifier "Fortified" (Tier: 4) — Armour }
++90(78-98) to Armour
+{ Desecrated Prefix Modifier "Stalwart" (Tier: 6) — Life }
++40(40-59) to maximum Life
+{ Fractured Suffix Modifier "of the Lion" (Tier: 5) — Attribute }
++20(17-20) to Strength
+{ Suffix Modifier "of Dueling" (Tier: 1) — Attack }
++2 to Level of all Melee Skills
+{ Suffix Modifier "of the Remora" (Tier: 3) — Life, Physical, Attack }
+Leech 7.54(7-7.9)% of Physical Attack Damage as Life
+--------
+Fractured Item
+
