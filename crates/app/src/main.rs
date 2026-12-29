@@ -4,9 +4,11 @@
 
 mod actions;
 mod hotkeys;
+mod icons;
 mod main_window;
 mod overlay;
 mod panel;
+mod prices_view;
 mod state;
 mod tray;
 
@@ -200,6 +202,8 @@ impl App {
     fn hide_main(&mut self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.main_hidden = true;
+        // FR-013: con la ventana oculta no se guarda ninguna textura de icono.
+        self.window.icons.clear();
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
@@ -396,6 +400,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.window.icons.shutdown();
         self.save_config();
         tracing::info!("salida");
     }
@@ -445,7 +450,7 @@ fn main() -> eframe::Result {
     let mut viewport = ViewportBuilder::default()
         .with_title("exileCompanion")
         .with_app_id("exileCompanion")
-        .with_inner_size([760.0, 500.0])
+        .with_inner_size([1300.0, 640.0])
         .with_min_inner_size([520.0, 320.0])
         .with_visible(!args.minimized);
     if let Some(icon) = icon {
@@ -507,6 +512,10 @@ fn main() -> eframe::Result {
                 }
             };
             let cache = Cache::open(&paths.cache_db()).ok().map(|o| o.cache);
+            // Iconos oficiales (spec 002): sin hilos ni red hasta que la pestaña Precios los pida.
+            let icon_ctx = cc.egui_ctx.clone();
+            let icon_service =
+                ec_icons::IconService::new(paths.icons_dir(), move || icon_ctx.request_repaint());
             let mut app = App {
                 paths,
                 config,
@@ -514,7 +523,7 @@ fn main() -> eframe::Result {
                 rx,
                 tx,
                 state: AppState::default(),
-                window: MainWindow::new(),
+                window: MainWindow::new(icons::IconTextures::new(Some(icon_service))),
                 main_hidden: args.minimized,
                 hide_on_start: args.minimized,
                 quitting: false,
@@ -533,6 +542,11 @@ fn main() -> eframe::Result {
                 _watcher: watcher,
             };
             app.update_last_fetch();
+            // Solo en builds de depuración: `EXILE_START_TAB=precios` abre esa pestaña (pruebas visuales).
+            #[cfg(debug_assertions)]
+            if std::env::var("EXILE_START_TAB").is_ok_and(|v| v == "precios") {
+                app.window.tab = main_window::Tab::Precios;
+            }
             Ok(Box::new(app))
         }),
     )

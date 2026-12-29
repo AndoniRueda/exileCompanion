@@ -88,3 +88,25 @@ fn scout_breach_converted_to_divine() {
         .collect();
     insta::assert_yaml_snapshot!(snap);
 }
+
+#[test]
+fn seven_day_series_from_both_sources() {
+    let lines = ninja::parse_overview(CURRENCY, Category::Currency).unwrap();
+    let alch = lines.iter().find(|l| l.item_id == "alch").unwrap();
+    assert_eq!(
+        alch.sparkline,
+        vec![6.06, 27.31, 7.85, -2.3, -7.25, -2.23, -22.16]
+    );
+    assert_eq!(alch.sparkline.last().copied(), alch.trend_7d);
+    let scout = scout::parse_page(SCOUT_BREACH, Category::Breach, 400.0)
+        .unwrap()
+        .0;
+    let with_series = scout.iter().filter(|l| l.sparkline.len() > 1).count();
+    assert!(with_series > 0);
+    for l in &scout {
+        assert!(l.sparkline.len() <= 7);
+        if let Some(first) = l.sparkline.first() {
+            assert!(first.abs() < 1e-9, "empieza en 0 %: {l:?}");
+        }
+    }
+}

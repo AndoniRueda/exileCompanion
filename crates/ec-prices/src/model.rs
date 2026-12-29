@@ -145,6 +145,19 @@ pub struct PriceLine {
     pub trend_7d: Option<f64>,
     pub volume: Option<f64>,
     pub icon_url: Option<String>,
+    /// Hasta 7 valores diarios, del más antiguo al más reciente, en % acumulado respecto al primero
+    /// (spec 002 FR-007). Vacío si la fuente no da serie.
+    pub sparkline: Vec<f64>,
+}
+
+/// Deja como mucho los 7 últimos valores finitos.
+#[must_use]
+pub fn clean_series(v: impl IntoIterator<Item = f64>) -> Vec<f64> {
+    let mut out: Vec<f64> = v.into_iter().filter(|x| x.is_finite()).collect();
+    if out.len() > 7 {
+        out.drain(..out.len() - 7);
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

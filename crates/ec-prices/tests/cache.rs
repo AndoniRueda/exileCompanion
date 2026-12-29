@@ -18,6 +18,7 @@ fn line(id: &str, name: &str, v: f64) -> PriceLine {
         trend_7d: Some(1.5),
         volume: Some(10.0),
         icon_url: None,
+        sparkline: vec![0.0, 2.5, -1.0],
     }
 }
 
@@ -314,4 +315,85 @@ fn leagues_no_longer_listed_are_removed() {
     // una respuesta vacía (sin conexión) no borra nada
     c.upsert_leagues(&[]).unwrap();
     assert_eq!(c.leagues().unwrap().len(), 2);
+}
+
+#[test]
+fn all_prices_series_and_volume_roundtrip() {
+    let (_d, c) = open();
+    let now = Timestamp::now();
+    let mut a = line("a", "Alpha", 1.0);
+    a.sparkline = vec![f64::NAN, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+    let mut b = line("b", "Beta", 2.0);
+    b.sparkline = Vec::new();
+    b.volume = None;
+    c.upsert_prices("L", &[a, b], SourceId::PoeNinja, now, 1800)
+        .unwrap();
+    c.upsert_prices("Other", &[line("z", "Zed", 1.0)], SourceId::PoeNinja, now, 1800)
+        .unwrap();
+    let mut all = c.all_prices("L", now).unwrap();
+    all.sort_by(|x, y| x.item_id.cmp(&y.item_id));
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        all[0].sparkline,
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+        "≤7, finitos, los últimos"
+    );
+    assert_eq!(all[0].volume, Some(10.0));
+    assert_eq!(all[1].sparkline, Vec::<f64>::new());
+    assert_eq!(all[1].volume, None);
+}
+
+#[test]
+fn daily_series_oldest_first() {
+    let (_d, c) = open();
+    let day = 86_400;
+    let base = Timestamp(1_800_000_000);
+    for i in 0..9 {
+        let at = Timestamp(base.0 + i * day);
+        #[allow(clippy::cast_precision_loss)]
+        let v = 1.0 + i as f64;
+        c.upsert_prices("L", &[line("a", "Alpha", v)], SourceId::Poe2Scout, at, 1800)
+            .unwrap();
+    }
+    assert_eq!(
+        c.daily_series("L", "a", 7).unwrap(),
+        vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+    );
+    assert_eq!(c.daily_series("L", "missing", 7).unwrap(), Vec::<f64>::new());
+}
+
+#[test]
+fn v0_database_is_migrated() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE price (league TEXT NOT NULL, item_id TEXT NOT NULL, name TEXT NOT NULL, category TEXT NOT NULL,
+                value_divine REAL NOT NULL, exalted_per_divine REAL NOT NULL, chaos_per_divine REAL NOT NULL,
+                trend_7d REAL, volume REAL, icon_url TEXT, source TEXT NOT NULL, fetched_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL, PRIMARY KEY (league, item_id));
+             INSERT INTO price VALUES ('L','a','Alpha','Currency',1,400,25,NULL,5,NULL,'poe.ninja',1,2);",
+        )
+        .unwrap();
+    }
+    let c = Cache::open(&path).unwrap().cache;
+    let all = c.all_prices("L", Timestamp::now()).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].sparkline, Vec::<f64>::new());
+    c.upsert_prices(
+        "L",
+        &[line("a", "Alpha", 1.0)],
+        SourceId::PoeNinja,
+        Timestamp::now(),
+        1800,
+    )
+    .unwrap();
+    assert_eq!(
+        c.all_prices("L", Timestamp::now()).unwrap()[0].sparkline,
+        vec![0.0, 2.5, -1.0]
+    );
+    drop(c);
+    // Reabrir no vuelve a migrar ni falla.
+    assert!(Cache::open(&path).is_ok());
 }

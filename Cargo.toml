@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ec-core", "crates/ec-prices", "crates/ec-win", "crates/app"]
+members = ["crates/ec-core", "crates/ec-prices", "crates/ec-icons", "crates/ec-win", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ publish = false
 ec-core = { path = "crates/ec-core" }
 ec-prices = { path = "crates/ec-prices" }
 ec-win = { path = "crates/ec-win" }
+ec-icons = { path = "crates/ec-icons" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.38"
 global-hotkey = "0.11"
@@ -28,6 +29,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 tracing-appender = "0.2"
 insta = { version = "1", features = ["yaml"] }
+png = "0.18"
+image-webp = "0.2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

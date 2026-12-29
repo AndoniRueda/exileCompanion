@@ -79,6 +79,13 @@ pub fn parse_page(
                 trend_7d: trend,
                 volume: i.current_quantity,
                 icon_url: i.icon_url,
+                // Misma forma que la serie de poe.ninja: % acumulado respecto al día más antiguo.
+                sparkline: match logs.last() {
+                    Some(old) if logs.len() > 1 => {
+                        crate::model::clean_series(logs.iter().rev().map(|v| (v / old - 1.0) * 100.0))
+                    }
+                    _ => Vec::new(),
+                },
             })
         })
         .collect();

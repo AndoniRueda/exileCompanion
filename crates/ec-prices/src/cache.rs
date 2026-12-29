@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS price (
     trend_7d REAL,
     volume REAL,
     icon_url TEXT,
+    sparkline TEXT,
     source TEXT NOT NULL,
     fetched_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
@@ -70,7 +71,10 @@ pub struct CachedPrice {
     pub exalted_per_divine: f64,
     pub chaos_per_divine: f64,
     pub trend_7d: Option<f64>,
+    pub volume: Option<f64>,
     pub icon_url: Option<String>,
+    /// Serie de 7 días en % acumulado (vacía si la fuente no la dio).
+    pub sparkline: Vec<f64>,
     pub source: SourceId,
     pub fetched_at: Timestamp,
     /// `now > price.expires_at`
@@ -119,6 +123,40 @@ fn is_corruption(e: &rusqlite::Error) -> bool {
         if matches!(f.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))
 }
 
+/// Versión del esquema (`PRAGMA user_version`). 1: columna `price.sparkline` (spec 002).
+const SCHEMA_VERSION: i64 = 1;
+
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    let has_sparkline: bool = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('price') WHERE name = 'sparkline'",
+        [],
+        |r| r.get::<_, i64>(0).map(|n| n > 0),
+    )?;
+    if !has_sparkline {
+        // La UI y el hilo de refresco abren la caché a la vez: si el otro ya añadió la columna, no es un error.
+        match conn.execute_batch("ALTER TABLE price ADD COLUMN sparkline TEXT") {
+            Err(e) if e.to_string().contains("duplicate column") => {}
+            r => r?,
+        }
+    }
+    conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+}
+
+fn encode_series(v: &[f64]) -> Option<String> {
+    let v = crate::model::clean_series(v.iter().copied());
+    (!v.is_empty()).then(|| v.iter().map(|x| format!("{x:.2}")).collect::<Vec<_>>().join(","))
+}
+
+fn decode_series(s: Option<String>) -> Vec<f64> {
+    s.map_or_else(Vec::new, |s| {
+        crate::model::clean_series(s.split(',').filter_map(|x| x.trim().parse().ok()))
+    })
+}
+
 fn try_open(path: &Path) -> Result<Connection, OpenError> {
     let classify = |e: rusqlite::Error| {
         if is_corruption(&e) {
@@ -138,6 +176,7 @@ fn try_open(path: &Path) -> Result<Connection, OpenError> {
         return Err(OpenError::Corrupt(ok));
     }
     conn.execute_batch(SCHEMA).map_err(classify)?;
+    migrate(&conn).map_err(classify)?;
     Ok(conn)
 }
 
@@ -237,13 +276,13 @@ impl Cache {
         {
             let mut up = tx.prepare_cached(
                 "INSERT INTO price (league, item_id, name, category, value_divine, exalted_per_divine, chaos_per_divine,
-                                    trend_7d, volume, icon_url, source, fetched_at, expires_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                    trend_7d, volume, icon_url, sparkline, source, fetched_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(league, item_id) DO UPDATE SET name = excluded.name, category = excluded.category,
                      value_divine = excluded.value_divine, exalted_per_divine = excluded.exalted_per_divine,
                      chaos_per_divine = CASE WHEN excluded.chaos_per_divine > 0 THEN excluded.chaos_per_divine ELSE price.chaos_per_divine END,
                      trend_7d = excluded.trend_7d, volume = excluded.volume,
-                     icon_url = COALESCE(excluded.icon_url, price.icon_url), source = excluded.source,
+                     icon_url = COALESCE(excluded.icon_url, price.icon_url), sparkline = excluded.sparkline, source = excluded.source,
                      fetched_at = excluded.fetched_at, expires_at = excluded.expires_at",
             )?;
             let mut daily = tx.prepare_cached(
@@ -272,6 +311,7 @@ impl Cache {
                     l.trend_7d,
                     l.volume,
                     l.icon_url,
+                    encode_series(&l.sparkline),
                     source.as_str(),
                     at.0,
                     expires
@@ -297,10 +337,34 @@ impl Cache {
             source: SourceId::parse(&r.get::<_, String>(8)?).unwrap_or(SourceId::PoeNinja),
             fetched_at: Timestamp(r.get(9)?),
             stale: now.0 > expires,
+            volume: r.get(11)?,
+            sparkline: decode_series(r.get(12)?),
         })
     }
 
-    const COLS: &'static str = "item_id, name, category, value_divine, exalted_per_divine, chaos_per_divine, trend_7d, icon_url, source, fetched_at, expires_at";
+    const COLS: &'static str = "item_id, name, category, value_divine, exalted_per_divine, chaos_per_divine, trend_7d, icon_url, source, fetched_at, expires_at, volume, sparkline";
+
+    /// Todos los precios de la liga (spec 002: el visor filtra en memoria). Sin orden garantizado.
+    pub fn all_prices(&self, league: &str, now: Timestamp) -> rusqlite::Result<Vec<CachedPrice>> {
+        let sql = format!("SELECT {} FROM price WHERE league = ?1", Self::COLS);
+        let mut st = self.conn.prepare_cached(&sql)?;
+        st.query_map(params![league], |r| Self::row_to_price(r, now))?
+            .collect()
+    }
+
+    /// Hasta `days` medias diarias en Divine, de la más antigua a la más reciente.
+    pub fn daily_series(&self, league: &str, item_id: &str, days: usize) -> rusqlite::Result<Vec<f64>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT avg_value_divine FROM price_daily WHERE league = ?1 AND item_id = ?2 ORDER BY day DESC LIMIT ?3",
+        )?;
+        let mut v: Vec<f64> = st
+            .query_map(params![league, item_id, i64::try_from(days).unwrap_or(7)], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        v.reverse();
+        Ok(v)
+    }
 
     /// Precio exacto por nombre (sin distinguir mayúsculas), siempre filtrado por liga.
     pub fn lookup(&self, league: &str, name: &str, now: Timestamp) -> rusqlite::Result<Option<CachedPrice>> {

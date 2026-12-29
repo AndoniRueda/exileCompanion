@@ -2,12 +2,14 @@
 
 use eframe::egui::{self, Color32, RichText};
 
-use ec_core::config::{Config, PanelPos, RefCurrency};
+use ec_core::config::{Config, PanelPos};
 use ec_core::events::{ActionId, WarningKind};
 use ec_core::hotkeys::{ActionRegistry, Chord, HotkeyConflict, Key};
 use ec_core::{DISCLAIMER, time};
-use ec_prices::cache::{Cache, CachedPrice};
+use ec_prices::cache::Cache;
 
+use crate::icons::IconTextures;
+use crate::prices_view::PricesView;
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,10 +85,10 @@ pub struct MainWindow {
     capture_error: Option<String>,
     /// Conflicto pendiente de confirmación.
     conflict: Option<(ActionId, Chord, HotkeyConflict)>,
-    /// Texto de búsqueda de la pestaña Precios.
-    query: String,
-    /// Resultados memorizados: (consulta, liga, refresco) → filas.
-    results: Option<((String, String, i64), Vec<CachedPrice>)>,
+    /// Pestaña Precios (spec 002).
+    prices: PricesView,
+    /// Texturas de los iconos de la pestaña Precios.
+    pub icons: IconTextures,
 }
 
 pub struct View<'a> {
@@ -103,14 +105,14 @@ pub struct View<'a> {
 }
 
 impl MainWindow {
-    pub fn new() -> Self {
+    pub fn new(icons: IconTextures) -> Self {
         Self {
             tab: Tab::default(),
             capturing: None,
             capture_error: None,
             conflict: None,
-            query: String::new(),
-            results: None,
+            prices: PricesView::default(),
+            icons,
         }
     }
 
@@ -159,9 +161,13 @@ impl MainWindow {
             ui.add_space(2.0);
         });
 
+        // FR-013: fuera de la pestaña Precios no se guarda ninguna textura de icono.
+        if self.tab != Tab::Precios {
+            self.icons.clear();
+        }
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Estado => estado(ui, view, commands),
-            Tab::Precios => self.precios(ui, view),
+            Tab::Precios => self.prices.ui(ui, view, &mut self.icons),
             Tab::Atajos => self.atajos(ui, view, commands),
             Tab::Ajustes => ajustes(ui, view, commands),
             Tab::AcercaDe => acerca_de(ui),
@@ -170,84 +176,6 @@ impl MainWindow {
 }
 
 impl MainWindow {
-    /// T046: consulta de precios de la caché (FR-019).
-    fn precios(&mut self, ui: &mut egui::Ui, view: &View<'_>) {
-        let Some(league) = view.config.league.clone() else {
-            ui.weak("Aún no hay liga seleccionada.");
-            return;
-        };
-        let Some(cache) = view.cache else {
-            warn_label(ui, "La caché de precios no está disponible.");
-            return;
-        };
-        let now = time::Timestamp::now();
-        ui.horizontal(|ui| {
-            ui.label("Buscar:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("p. ej. Divine, Breach Splinter, Omen…")
-                    .desired_width(280.0),
-            );
-            match view.last_fetch {
-                Some(t) => ui.weak(format!(
-                    "Precios de {league}: actualizados a las {} UTC ({})",
-                    t.hh_mm(0),
-                    time::format_age_es(time::age_secs(now, t))
-                )),
-                None => ui.weak(format!(
-                    "Aún no hay precios de {league}. Abre el juego o pulsa «Actualizar»."
-                )),
-            };
-        });
-        let refreshed = view.state.prices_updated.as_ref().map_or(0, |(_, t)| t.0);
-        let key = (self.query.trim().to_owned(), league.clone(), refreshed);
-        if self.results.as_ref().is_none_or(|(k, _)| *k != key) {
-            let rows = cache.search(&league, &key.0, 60, now).unwrap_or_default();
-            self.results = Some((key, rows));
-        }
-        let rows = self.results.as_ref().map_or(&[][..], |(_, r)| r.as_slice());
-        let currency = view.config.reference_currency;
-        ui.add_space(4.0);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("prices")
-                .num_columns(6)
-                .striped(true)
-                .spacing([14.0, 4.0])
-                .show(ui, |ui| {
-                    for h in ["Item", "Valor", "En Divine", "7 días", "Categoría", "Fuente"] {
-                        ui.strong(h);
-                    }
-                    ui.end_row();
-                    for p in rows {
-                        ui.label(&p.name);
-                        ui.label(format_value(p, currency));
-                        ui.label(format!("{} div", fmt_num(p.value_divine)));
-                        match p.trend_7d {
-                            Some(t) if t >= 0.0 => {
-                                ui.colored_label(Color32::from_rgb(120, 200, 120), format!("+{t:.0}%"))
-                            }
-                            Some(t) => ui.colored_label(Color32::from_rgb(220, 110, 110), format!("{t:.0}%")),
-                            None => ui.weak("—"),
-                        };
-                        ui.label(&p.category);
-                        let age = time::format_age_es(p.age_secs(now));
-                        if p.stale {
-                            ui.colored_label(
-                                Color32::from_rgb(230, 180, 60),
-                                format!("{} · {age} · antiguo", p.source.as_str()),
-                            );
-                        } else {
-                            ui.weak(format!("{} · {age}", p.source.as_str()));
-                        }
-                        ui.end_row();
-                    }
-                });
-            if rows.is_empty() && !self.query.trim().is_empty() {
-                ui.weak("Sin resultados.");
-            }
-        });
-    }
-
     /// T029: atajos configurables con captura y confirmación de conflictos (FR-005, FR-007).
     fn atajos(&mut self, ui: &mut egui::Ui, view: &View<'_>, commands: &mut Vec<UiCommand>) {
         ui.label("Los atajos solo actúan con PoE2 en primer plano; fuera del juego las teclas llegan a la aplicación activa.");
@@ -544,29 +472,6 @@ fn liga(ui: &mut egui::Ui, view: &View<'_>, commands: &mut Vec<UiCommand>) {
     });
 }
 
-fn fmt_num(v: f64) -> String {
-    if v >= 100.0 {
-        format!("{v:.0}")
-    } else if v >= 10.0 {
-        format!("{v:.1}")
-    } else if v >= 0.1 {
-        format!("{v:.2}")
-    } else {
-        format!("{v:.4}")
-    }
-}
-
-fn format_value(p: &CachedPrice, currency: RefCurrency) -> String {
-    match currency {
-        RefCurrency::Exalted => format!("{} ex", fmt_num(p.value_exalted())),
-        RefCurrency::Divine => format!("{} div", fmt_num(p.value_divine)),
-        RefCurrency::Chaos => p.value_chaos().map_or_else(
-            || format!("{} ex", fmt_num(p.value_exalted())),
-            |c| format!("{} c", fmt_num(c)),
-        ),
-    }
-}
-
 /// FR-023: dónde aparece el panel de estado del overlay.
 fn posicion_overlay(ui: &mut egui::Ui, config: &Config, commands: &mut Vec<UiCommand>) {
     let current = config.overlay.panels.get("status").copied().unwrap_or(PanelPos {
@@ -617,5 +522,7 @@ fn acerca_de(ui: &mut egui::Ui) {
     ui.add_space(8.0);
     ui.strong(DISCLAIMER);
     ui.label("Path of Exile es una marca de Grinding Gear Games. Esta aplicación no lee la memoria del juego, no modifica sus archivos y no automatiza acciones.");
-    ui.label("Datos de precios: poe.ninja y poe2scout.");
+    ui.label(
+        "Datos de precios: poe.ninja y poe2scout. Iconos: arte oficial del juego (poe.ninja y CDN de GGG).",
+    );
 }

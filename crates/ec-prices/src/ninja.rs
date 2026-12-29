@@ -52,6 +52,8 @@ struct Line {
 struct Sparkline {
     #[serde(rename = "totalChange", default)]
     total_change: Option<f64>,
+    #[serde(default)]
+    data: Vec<Option<f64>>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +87,9 @@ pub fn parse_overview(json: &str, category: Category) -> Result<Vec<PriceLine>, 
                 trend_7d: l.sparkline.as_ref().and_then(|s| s.total_change),
                 volume: l.volume,
                 icon_url: item.and_then(|i| i.image.clone()),
+                sparkline: l.sparkline.as_ref().map_or_else(Vec::new, |s| {
+                    crate::model::clean_series(s.data.iter().flatten().copied())
+                }),
             }
         })
         .collect())

@@ -31,7 +31,7 @@ Para tener price check, valor del alijo, precios de mecánicas y consejos de bui
 
 exileCompanion junta lo útil de todas ellas con tres reglas:
 1. **Cumplir las normas de GGG.** Una acción por pulsación, sin lectura de memoria y solo APIs públicas.
-2. **Local y privado.** Las únicas conexiones son poe.ninja y poe2scout.
+2. **Local y privado.** Las únicas conexiones son poe.ninja, poe2scout y el CDN oficial de GGG (solo para los iconos).
 3. **Mínimo consumo.** Rust nativo, sin navegador embebido. Con el juego cerrado no hace nada.
 
 Se inspira en tres herramientas:
@@ -79,10 +79,11 @@ Se cambian en la pestaña **Atajos**: *Cambiar*, pulsar la combinación y listo.
 | Pestaña | Qué hace |
 |---|---|
 | **Estado** | Estado de PoE2, del overlay y de los precios, y avisos (pantalla completa, HDR, liga terminada…) |
-| **Precios** | Búsqueda por nombre: valor en Exalted y Divine, tendencia de 7 días, categoría, fuente y antigüedad. Incluye currency, runas, omens, Breach, Expedition, Delirium, Abyss, esencias, soul cores, ídolos, gemas y Verisium |
+| **Precios** | Visor al estilo del Currency Exchange del juego: categorías a la izquierda, buscador y fichas de 4 en 4 con el icono oficial, el nombre y el precio. Las variantes de un objeto (Chaos Orb → Greater → Perfect) aparecen juntas y primero. Al pulsar una ficha se abre su detalle (valor en Exalted y Divine, gráfica de 7 días, categoría, fuente y antigüedad). Incluye currency, runas, omens, Breach, Expedition, Delirium, Abyss, esencias, soul cores, ídolos, gemas y Verisium |
 | **Atajos** | Configuración de atajos |
 | **Ajustes** | Liga, arranque con Windows y **posición del panel del overlay** (esquinas o ajuste fino, con vista previa sobre el juego) |
 
+- En **Precios**, escribe para buscar; usa las flechas para moverte entre fichas, `Enter` para abrir o cerrar el detalle y `Esc` para cerrarlo.
 - **⟳ Actualizar**, en la cabecera, descarga ligas y precios en el momento.
 - Al **cerrar la ventana**, la app sigue activa junto al reloj. Para salir del todo: icono junto al reloj → **Salir**.
 
@@ -94,7 +95,8 @@ Se cambian en la pestaña **Atajos**: *Cambiar*, pulsar la combinación y listo.
 | Al abrir PoE2 | Ligas y precios caducados |
 | Cada 30 min **mientras el juego está abierto** | Precios |
 | Al pulsar ⟳ Actualizar | Ligas y precios |
-| Con el juego cerrado | **Nada** |
+| Al ver en **Precios** fichas cuyo icono no está guardado | Ese icono, una sola vez (también con el juego cerrado, porque lo pides tú) |
+| Con el juego cerrado | **Nada más** |
 
 Si poe.ninja falla en una categoría, se usa poe2scout. Sin conexión, la app sigue mostrando los últimos precios guardados, marcados como *antiguo*.
 
@@ -111,6 +113,7 @@ Si poe.ninja falla en una categoría, se usa poe2scout. Sin conexión, la app si
 |---|---|
 | Configuración (atajos, liga, posición del overlay…) | `%APPDATA%\exileCompanion\config.toml` |
 | Caché de precios e historial diario por liga | `%LOCALAPPDATA%\exileCompanion\cache.sqlite` |
+| Iconos oficiales descargados (unos pocos MB) | `%LOCALAPPDATA%\exileCompanion\icons\` |
 | Historial de ligas terminadas (si eliges *Archivar*) | `%LOCALAPPDATA%\exileCompanion\archive-<liga>.sqlite` |
 | Logs (se guardan 7 días) | `%LOCALAPPDATA%\exileCompanion\logs\` |
 | Arranque con Windows (opcional) | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\exileCompanion` |
@@ -141,7 +144,7 @@ Lo que la app **no hace**:
 - **No envía pulsaciones al juego.** Cada atajo produce como mucho una acción.
 
 Lo que la app **sí hace**:
-- **Conexiones salientes:** solo a `poe.ninja` y `api.poe2scout.com`, con un User-Agent genérico (`exileCompanion/<versión>`). Respeta `Retry-After` y espera cada vez más entre reintentos cuando hay errores.
+- **Conexiones salientes:** solo a `poe.ninja` y `api.poe2scout.com` (precios), y a `assets.poe.ninja` y `web.poecdn.com` (iconos de los objetos), con un User-Agent genérico (`exileCompanion/<versión>`). Respeta `Retry-After` y espera cada vez más entre reintentos cuando hay errores. Los iconos se descargan como mucho de 4 en 4, solo los que estás viendo, y se guardan en disco para no volver a pedirlos.
 - **Telemetría:** ninguna. Los logs no guardan cuentas, cookies ni rutas de usuario.
 
 Se comprueba en cada fase buscando en el código (`grep`) las llamadas prohibidas: `ReadProcessMemory`, `WriteProcessMemory`, `PROCESS_VM_READ`, `SendInput` y `keybd_event`.
@@ -150,7 +153,7 @@ Se comprueba en cada fase buscando en el código (`grep`) las llamadas prohibida
 
 | Fase | Contenido | Sustituye a | Estado |
 |---|---|---|---|
-| 0 · base | Ventana, overlay, atajos, liga automática, caché local de precios | — | ✅ |
+| 0 · base | Ventana, overlay, atajos, liga automática, caché local de precios y visor de precios con iconos | — | ✅ |
 | 1 · price check | Precio del item bajo el ratón con un atajo | POE Overlay II (checker) | ⏳ |
 | 2 · alijo | Valor de las pestañas e historial de snapshots | POE Overlay II (alijo) | ⏳ |
 | 3 · mecánicas | Precios de recompensas de Ritual, Expedition y Breach | Divine Flow | ⏳ |
@@ -194,6 +197,7 @@ crates/
   ec-core    tipos comunes, bus de eventos, atajos, configuración, logging
   ec-win     integración con Windows (todo el código unsafe): seguimiento de PoE2, foco, una instancia, autoarranque, HDR/DPI
   ec-prices  ligas, fuentes (poe.ninja, poe2scout), control de peticiones, caché SQLite, hilo de refresco
+  ec-icons   iconos oficiales: descarga bajo demanda, caché en disco, decodificación PNG/WebP
   app        binario exile-companion: ventana principal, overlay, panel, icono junto al reloj (egui/eframe + glow)
 ```
 
