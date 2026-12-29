@@ -50,14 +50,17 @@ pub fn estimate(prices_ex: &[Option<f64>]) -> Option<Estimate> {
         return None;
     }
     v.sort_by(f64::total_cmp);
-    let m = median(&v);
-    // Cebos (muy por debajo) y precios desorbitados.
-    let kept: Vec<f64> = v
-        .iter()
-        .copied()
-        .filter(|p| *p >= 0.5 * m && *p <= 3.0 * m)
-        .collect();
+    // El precio de mercado está en los más baratos: los caros (p. ej. la mitad de los anuncios en divine)
+    // no deben arrastrar la mediana. Referencia = mediana de la mitad barata.
+    let cheap_median = |s: &[f64]| median(&s[..s.len().div_ceil(2).max(3).min(s.len())]);
+    // 1. Cebos: muy por debajo de la referencia.
+    let r = cheap_median(&v);
+    let kept: Vec<f64> = v.iter().copied().filter(|p| *p >= 0.5 * r).collect();
     let kept = if kept.is_empty() { v } else { kept };
+    // 2. Grupo de mercado: hasta el doble de la referencia barata (sin los cebos).
+    let base = cheap_median(&kept);
+    let group: Vec<f64> = kept.iter().copied().filter(|p| *p <= 2.0 * base).collect();
+    let kept = if group.is_empty() { kept } else { group };
     let (min, max) = (kept[0], kept[kept.len() - 1]);
     let spread = max / min;
     let reliability = if kept.len() >= 8 && spread <= 2.0 {
@@ -91,6 +94,18 @@ mod tests {
         assert!((e.min_ex - 10.0).abs() < 1e-9 && (e.max_ex - 16.0).abs() < 1e-9);
         assert!((e.value_ex - 12.5).abs() < 1e-9);
         assert_eq!(e.reliability, Reliability::High);
+    }
+
+    #[test]
+    fn expensive_half_does_not_drag_the_value() {
+        // 5 anuncios a 10–15 ex y 5 a 1–2 div (~357 ex): el mercado son los baratos.
+        let e = estimate(&s(&[
+            10.0, 10.0, 10.0, 14.0, 15.0, 357.0, 357.0, 357.0, 357.0, 714.0,
+        ]))
+        .unwrap();
+        assert!((e.value_ex - 10.0).abs() < 1e-9, "{e:?}");
+        assert!((e.min_ex - 10.0).abs() < 1e-9 && (e.max_ex - 15.0).abs() < 1e-9);
+        assert_eq!(e.used, 5);
     }
 
     #[test]

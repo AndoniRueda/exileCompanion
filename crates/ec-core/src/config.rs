@@ -103,6 +103,9 @@ pub struct Config {
     pub schema: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub league: Option<String>,
+    /// Cuenta del trade (`Nombre#1234`) para leer tus pestañas públicas (spec 004).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     pub reference_currency: RefCurrency,
     pub refresh_minutes: u16,
     pub autostart: bool,
@@ -119,6 +122,7 @@ impl Default for Config {
             ("window.show", "Alt+Shift+W"),
             ("overlay.demo_panel", "Alt+Shift+P"),
             ("pricecheck.run", "Alt+D"),
+            ("stash.toggle", "Alt+Shift+S"),
         ]
         .into_iter()
         .map(|(a, c)| (a.to_owned(), c.to_owned()))
@@ -135,6 +139,7 @@ impl Default for Config {
         Self {
             schema: SCHEMA,
             league: None,
+            account: None,
             reference_currency: RefCurrency::Exalted,
             refresh_minutes: REFRESH_DEFAULT,
             autostart: false,
@@ -178,6 +183,13 @@ impl Config {
             None => {}
             Some(toml::Value::String(s)) if !s.trim().is_empty() => cfg.league = Some(s.trim().to_owned()),
             Some(_) => warn.push("`league` inválida: se usará la liga vigente".to_owned()),
+        }
+        match table.get("account") {
+            None => {}
+            Some(toml::Value::String(s)) if valid_account(s.trim()) => {
+                cfg.account = Some(s.trim().to_owned());
+            }
+            Some(_) => warn.push("`account` debe tener el formato Nombre#1234: se ignora".to_owned()),
         }
         if let Some(v) = table.get("reference_currency") {
             match v.as_str().and_then(RefCurrency::parse) {
@@ -252,6 +264,19 @@ impl Config {
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, path)
     }
+}
+
+/// Cuenta del trade: `Nombre#1234` (nombre sin espacios ni `#`, y 4 dígitos).
+#[must_use]
+pub fn valid_account(s: &str) -> bool {
+    let Some((name, tag)) = s.split_once('#') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= 40
+        && !name.contains(char::is_whitespace)
+        && tag.len() == 4
+        && tag.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn parse_panel(v: &toml::Value) -> Option<PanelPos> {

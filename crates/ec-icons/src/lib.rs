@@ -132,6 +132,8 @@ struct Inner {
     cv: Condvar,
     out: Mutex<Vec<IconEvent>>,
     waker: Box<dyn Fn() + Send + Sync>,
+    /// Lado máximo de las imágenes decodificadas.
+    max_side: usize,
 }
 
 impl Inner {
@@ -187,8 +189,18 @@ impl IconService {
                 cv: Condvar::new(),
                 out: Mutex::new(Vec::new()),
                 waker: Box::new(waker),
+                max_side: decode::MAX_SIDE,
             }),
         }
+    }
+
+    /// Como `new`, para iconos que se dibujan grandes: se decodifican hasta `decode::LARGE_SIDE`.
+    pub fn new_large(dir: PathBuf, waker: impl Fn() + Send + Sync + 'static) -> Self {
+        let mut s = Self::new(dir, waker);
+        if let Some(inner) = Arc::get_mut(&mut s.inner) {
+            inner.max_side = decode::LARGE_SIDE;
+        }
+        s
     }
 
     /// Pide un icono (idempotente). Lo pedido más recientemente va primero. `false` si la URL no está permitida.
@@ -330,7 +342,7 @@ fn load(inner: &Inner, url: &str) -> Outcome {
         return Outcome::Failed { retryable: false };
     };
     match disk::read(&inner.dir, &name) {
-        Ok(Some(bytes)) => match decode::decode(&bytes, ext) {
+        Ok(Some(bytes)) => match decode::decode_max(&bytes, ext, inner.max_side) {
             Ok(img) => return Outcome::Ready(img),
             Err(e) => {
                 tracing::warn!(%e, file = %name, "icono en disco no válido: se descarga de nuevo");
@@ -341,7 +353,7 @@ fn load(inner: &Inner, url: &str) -> Outcome {
         Err(e) => tracing::warn!(%e, file = %name, "no se pudo leer el icono"),
     }
     match inner.fetcher.get(url, MAX_BYTES) {
-        Ok(bytes) => match decode::decode(&bytes, ext) {
+        Ok(bytes) => match decode::decode_max(&bytes, ext, inner.max_side) {
             Ok(img) => {
                 if let Err(e) = disk::write(&inner.dir, &name, &bytes) {
                     tracing::warn!(%e, "no se pudo guardar el icono");

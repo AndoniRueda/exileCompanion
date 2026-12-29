@@ -17,15 +17,17 @@ pub enum Tab {
     #[default]
     Estado,
     Precios,
+    Alijo,
     Atajos,
     Ajustes,
     AcercaDe,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 6] = [
         Tab::Estado,
         Tab::Precios,
+        Tab::Alijo,
         Tab::Atajos,
         Tab::Ajustes,
         Tab::AcercaDe,
@@ -35,6 +37,7 @@ impl Tab {
         match self {
             Tab::Estado => "Estado",
             Tab::Precios => "Precios",
+            Tab::Alijo => "Alijo",
             Tab::Atajos => "Atajos",
             Tab::Ajustes => "Ajustes",
             Tab::AcercaDe => "Acerca de",
@@ -56,6 +59,8 @@ pub enum UiCommand {
     SetLeague(String),
     /// Combinación que envía el price check para copiar el objeto (spec 003 FR-002).
     SetCopyChord(CopyChord),
+    /// Órdenes de la vista del alijo (spec 004).
+    Stash(crate::stash_view::StashCommand),
     RefreshNow,
     ArchiveLeague(String),
     DeleteLeague(String),
@@ -118,7 +123,14 @@ impl MainWindow {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, view: &View<'_>, commands: &mut Vec<UiCommand>) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        view: &View<'_>,
+        (stash, stash_icons): (&mut crate::stash::StashState, &mut IconTextures),
+        sargs: &crate::stash_window::Args<'_>,
+        commands: &mut Vec<UiCommand>,
+    ) {
         let state = view.state;
         egui::Panel::top("header").show(ui, |ui| {
             ui.add_space(4.0);
@@ -163,13 +175,28 @@ impl MainWindow {
             ui.add_space(2.0);
         });
 
-        // FR-013: fuera de la pestaña Precios no se guarda ninguna textura de icono.
-        if self.tab != Tab::Precios {
+        // FR-013: fuera de las pestañas con iconos no se guarda ninguna textura.
+        if !matches!(self.tab, Tab::Precios | Tab::Alijo) {
             self.icons.clear();
         }
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
             Tab::Estado => estado(ui, view, commands),
             Tab::Precios => self.prices.ui(ui, view, &mut self.icons),
+            Tab::Alijo => {
+                let mut out = Vec::new();
+                // Iconos a tamaño real (los del visor de precios van reducidos).
+                let mut c = crate::stash_view::StashCtx {
+                    icons: stash_icons,
+                    now: ui.input(|i| i.time),
+                    epoch: sargs.epoch,
+                    units: sargs.units,
+                    account: sargs.account,
+                    league: sargs.league,
+                    s: 1.0,
+                };
+                crate::stash_view::ui(ui, stash, &mut c, &mut out);
+                commands.extend(out.into_iter().map(UiCommand::Stash));
+            }
             Tab::Atajos => self.atajos(ui, view, commands),
             Tab::Ajustes => ajustes(ui, view, commands),
             Tab::AcercaDe => acerca_de(ui),

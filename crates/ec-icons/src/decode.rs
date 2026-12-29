@@ -6,6 +6,8 @@ use crate::url::Ext;
 
 /// Lado máximo de la imagen entregada a la UI.
 pub const MAX_SIDE: usize = 64;
+/// Lado máximo para iconos que se dibujan grandes (cuadrícula del alijo, spec 004).
+pub const LARGE_SIDE: usize = 256;
 /// Lado máximo aceptado al decodificar (protege de imágenes enormes).
 const MAX_SOURCE_SIDE: u32 = 1024;
 
@@ -37,11 +39,16 @@ fn sniff(bytes: &[u8], ext: Ext) -> Ext {
 }
 
 pub fn decode(bytes: &[u8], ext: Ext) -> Result<Rgba, DecodeError> {
+    decode_max(bytes, ext, MAX_SIDE)
+}
+
+/// Como `decode`, con el lado máximo que se pida.
+pub fn decode_max(bytes: &[u8], ext: Ext, max_side: usize) -> Result<Rgba, DecodeError> {
     let (w, h, rgba) = match sniff(bytes, ext) {
         Ext::Png => decode_png(bytes)?,
         Ext::Webp => decode_webp(bytes)?,
     };
-    Ok(downscale(&premultiply(rgba), w as usize, h as usize))
+    Ok(downscale(&premultiply(rgba), w as usize, h as usize, max_side))
 }
 
 fn check_dims(w: u32, h: u32) -> Result<(), DecodeError> {
@@ -134,16 +141,16 @@ fn premultiply(mut rgba: Vec<u8>) -> Vec<u8> {
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-fn downscale(src: &[u8], w: usize, h: usize) -> Rgba {
+fn downscale(src: &[u8], w: usize, h: usize, max_side: usize) -> Rgba {
     let side = w.max(h);
-    if side <= MAX_SIDE {
+    if side <= max_side {
         return Rgba {
             size: [w, h],
             pixels: src.to_vec(),
         };
     }
-    let tw = ((w * MAX_SIDE) as f64 / side as f64).round().max(1.0) as usize;
-    let th = ((h * MAX_SIDE) as f64 / side as f64).round().max(1.0) as usize;
+    let tw = ((w * max_side) as f64 / side as f64).round().max(1.0) as usize;
+    let th = ((h * max_side) as f64 / side as f64).round().max(1.0) as usize;
     let mut out = vec![0u8; tw * th * 4];
     for ty in 0..th {
         let y0 = ty * h / th;
@@ -225,7 +232,7 @@ mod tests {
     #[test]
     fn box_filter_keeps_aspect() {
         let src = vec![255u8; 128 * 64 * 4];
-        let img = downscale(&src, 128, 64);
+        let img = downscale(&src, 128, 64, MAX_SIDE);
         assert_eq!(img.size, [64, 32]);
         assert!(img.pixels.iter().all(|&v| v == 255));
     }

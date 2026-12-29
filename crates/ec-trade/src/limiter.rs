@@ -2,8 +2,9 @@
 //!
 //! `X-Rate-Limit-Ip: 5:10:60,15:60:300` = reglas `máx:ventana:penalización`;
 //! `X-Rate-Limit-Ip-State: 1:10:0,…` = `usadas:ventana:penalización activa`. Cada regla lleva su propia
-//! cuenta (lo que el servidor dice de la ventana de 6 h no cuenta en la de 10 s). Se deja una petición de
-//! margen en cada regla y se respeta `Retry-After`.
+//! cuenta (lo que el servidor dice de la ventana de 6 h no cuenta en la de 10 s). Se deja margen en cada
+//! regla (una petición, o el 10 % en las grandes: una penalización cuesta minutos) y se respeta
+//! `Retry-After`.
 
 use std::collections::VecDeque;
 
@@ -39,7 +40,8 @@ impl Rule {
     /// Segundos hasta poder enviar otra (0 = ya), con una de margen.
     fn wait(&mut self, now: u64) -> u64 {
         self.expire(now);
-        let allowed = self.max.saturating_sub(1).max(1) as usize;
+        let margin = (self.max / 10).max(1);
+        let allowed = self.max.saturating_sub(margin).max(1) as usize;
         if self.sent.len() < allowed {
             return 0;
         }
@@ -48,11 +50,17 @@ impl Rule {
     }
 }
 
+/// Separación mínima entre dos peticiones (s). El trade tiene un freno que no anuncia en las cabeceras:
+/// varias peticiones a menos de un segundo dan un 429 de 10 minutos sin reglas ni estado.
+pub const MIN_GAP: u64 = 2;
+
 #[derive(Debug, Clone, Default)]
 pub struct Limiter {
     rules: Vec<Rule>,
     /// Hasta cuándo no se puede enviar nada (429, penalización activa).
     blocked_until: u64,
+    /// Instante (s) de la última petición enviada.
+    last_sent: Option<u64>,
 }
 
 fn parse_triplets(s: &str) -> Vec<(u64, u64, u64)> {
@@ -71,6 +79,7 @@ impl Limiter {
         Self {
             rules: vec![Rule::new(5, 10), Rule::new(15, 60)],
             blocked_until: 0,
+            last_sent: None,
         }
     }
 
@@ -79,12 +88,20 @@ impl Limiter {
         if now < self.blocked_until {
             return Err(self.blocked_until - now);
         }
-        let wait = self.rules.iter_mut().map(|r| r.wait(now)).max().unwrap_or(0);
+        let gap = self.last_sent.map_or(0, |t| (t + MIN_GAP).saturating_sub(now));
+        let wait = self
+            .rules
+            .iter_mut()
+            .map(|r| r.wait(now))
+            .max()
+            .unwrap_or(0)
+            .max(gap);
         if wait > 0 { Err(wait) } else { Ok(()) }
     }
 
     /// Anota una petición enviada.
     pub fn record(&mut self, now: u64) {
+        self.last_sent = Some(now);
         // El reloj va en segundos enteros: se anota en el segundo siguiente para que la petición nunca
         // «caduque» aquí antes que en el servidor (una enviada a x.95 cuenta hasta x+1+ventana).
         for r in &mut self.rules {
@@ -142,6 +159,8 @@ impl Limiter {
             block = block.max(ra);
         }
         if block > 0 {
+            // Qué regla ha saltado (para corregir el margen si vuelve a pasar).
+            log_limit(resp, block);
             self.blocked_until = self.blocked_until.max(now + block);
             Some(block)
         } else {
@@ -158,6 +177,20 @@ impl Limiter {
     pub fn restore_block(&mut self, until: u64) {
         self.blocked_until = self.blocked_until.max(until);
     }
+}
+
+/// Deja constancia de las cabeceras de límite cuando el trade impone una espera (sin datos personales).
+fn log_limit(resp: &Response, block: u64) {
+    let h = |k: &str| resp.header(k).unwrap_or("-").to_owned();
+    tracing::warn!(
+        status = resp.status,
+        espera = block,
+        politica = %h("x-rate-limit-policy"),
+        reglas = %h("x-rate-limit-ip"),
+        estado = %h("x-rate-limit-ip-state"),
+        retry_after = %h("retry-after"),
+        "trade: límite de peticiones alcanzado"
+    );
 }
 
 #[cfg(test)]
@@ -190,6 +223,7 @@ mod tests {
             assert_eq!(l.check(now), Ok(()));
             l.record(now);
             l.update(&r, now);
+            l.last_sent = None; // aquí se prueban las reglas, no la separación mínima
             now += 1;
         }
         // 4 en 10 s: la 5.ª (el máximo) se reserva como margen.
@@ -258,7 +292,34 @@ mod tests {
         for t in 0..4 {
             assert_eq!(l.check(t), Ok(()));
             l.record(t);
+            l.last_sent = None;
         }
         assert!(l.check(4).is_err());
+    }
+
+    #[test]
+    fn requests_are_spaced() {
+        let mut l = Limiter::new();
+        assert_eq!(l.check(100), Ok(()));
+        l.record(100);
+        assert_eq!(l.check(100), Err(MIN_GAP));
+        assert_eq!(l.check(101), Err(1));
+        assert_eq!(l.check(100 + MIN_GAP), Ok(()));
+    }
+
+    #[test]
+    fn big_rules_keep_ten_percent() {
+        let mut r = Rule::new(30, 300);
+        for t in 0..27 {
+            assert_eq!(r.wait(1000 + t), 0, "petición {t}");
+            r.sent.push_back(1000 + t + 1);
+        }
+        assert!(r.wait(1030) > 0, "con 30 por ventana se dejan 3 de margen");
+        let mut small = Rule::new(5, 10);
+        for t in 0..4 {
+            assert_eq!(small.wait(2000 + t), 0);
+            small.sent.push_back(2000 + t + 1);
+        }
+        assert!(small.wait(2004) > 0);
     }
 }

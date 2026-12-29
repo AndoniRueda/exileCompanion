@@ -73,7 +73,10 @@ impl GameState {
             // El foco en una ventana propia solo cuenta como juego si es el panel interactivo (FR-004);
             // la ventana principal cuenta como otra aplicación.
             GameEvent::OwnForeground if self.panel_open && self.status == GameStatus::Foreground => {}
-            GameEvent::OwnForeground | GameEvent::Background | GameEvent::Restored => {
+            GameEvent::OwnForeground
+            | GameEvent::Background
+            | GameEvent::CaptureForeground
+            | GameEvent::Restored => {
                 if self.status == GameStatus::Foreground {
                     t.close_panel = true;
                 }

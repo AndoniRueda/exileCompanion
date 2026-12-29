@@ -28,6 +28,8 @@ pub enum GameEvent {
     /// El foco pasó a una ventana propia (panel interactivo): sigue contando como juego (FR-004).
     OwnForeground,
     Background,
+    /// El foco pasó a una herramienta de captura (Recortes…): fondo, pero el panel del price check se queda.
+    CaptureForeground,
     Minimized,
     Restored,
     /// Rectángulo y factor de escala del monitor del juego.

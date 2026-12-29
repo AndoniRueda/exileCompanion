@@ -89,6 +89,13 @@ impl Hotkeys {
                 self.escape = None;
                 self.escape_action = None;
             }
+            // Ya registrado para otra ventana: solo cambia a qué acción va.
+            (true, Some(hk)) if self.escape_action != Some(action) => {
+                if let Ok(mut m) = self.map.lock() {
+                    m.insert(hk.id(), action);
+                }
+                self.escape_action = Some(action);
+            }
             _ => {}
         }
     }

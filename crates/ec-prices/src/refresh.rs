@@ -288,6 +288,8 @@ impl Worker {
             .is_some_and(|t| t.plus_secs(ttl_secs).0 > now.0);
         if fresh && !force {
             tracing::debug!(reason = reason.as_str(), "precios vigentes: no se refresca");
+            // Los únicos llevan su propia fecha (p. ej. la primera vez tras actualizar la app).
+            self.refresh_uniques(&league, ttl_secs);
             return;
         }
 
@@ -322,12 +324,34 @@ impl Worker {
                 }
             }
         }
+        self.refresh_uniques(&league, ttl);
         tracing::info!(reason = reason.as_str(), league = %league, categorias = ok_categories, "refresh");
         if ok_categories > 0 {
             self.events.send(AppEvent::PricesUpdated {
                 league,
                 at: Timestamp::now(),
             });
+        }
+    }
+
+    /// Precios de únicos de poe2scout (spec 004 FR-005a), con el mismo TTL que el resto.
+    fn refresh_uniques(&mut self, league: &str, ttl: i64) {
+        let now = Timestamp::now();
+        let fresh = self
+            .cache
+            .uniques_fetched_at(league)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.plus_secs(ttl).0 > now.0);
+        if fresh {
+            return;
+        }
+        if let Some(Ok(items)) = self.guarded(SourceId::Poe2Scout, |h| crate::scout::fetch_uniques(h, league))
+        {
+            match self.cache.upsert_uniques(league, &items, Timestamp::now()) {
+                Ok(n) => tracing::info!(unicos = n, "precios de únicos"),
+                Err(e) => tracing::error!(%e, "no se pudieron guardar los únicos"),
+            }
         }
     }
 

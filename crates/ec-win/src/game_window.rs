@@ -270,7 +270,11 @@ impl Tracker {
             Focus::Own => {}
             Focus::Other => {
                 if self.game.is_some() {
-                    self.emit(GameEvent::Background);
+                    if foreground::is_capture_tool(hwnd) {
+                        self.emit(GameEvent::CaptureForeground);
+                    } else {
+                        self.emit(GameEvent::Background);
+                    }
                 }
             }
         }

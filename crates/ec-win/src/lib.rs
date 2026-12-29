@@ -20,3 +20,4 @@ pub mod memory;
 pub mod shell;
 #[cfg(windows)]
 pub mod single_instance;
+pub mod window_style;

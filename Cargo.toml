@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ec-core", "crates/ec-prices", "crates/ec-icons", "crates/ec-items", "crates/ec-trade", "crates/ec-win", "crates/app"]
+members = ["crates/ec-core", "crates/ec-prices", "crates/ec-icons", "crates/ec-items", "crates/ec-trade", "crates/ec-stash", "crates/ec-win", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,7 @@ ec-win = { path = "crates/ec-win" }
 ec-icons = { path = "crates/ec-icons" }
 ec-items = { path = "crates/ec-items" }
 ec-trade = { path = "crates/ec-trade" }
+ec-stash = { path = "crates/ec-stash" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
 egui = "0.38"
 global-hotkey = "0.11"

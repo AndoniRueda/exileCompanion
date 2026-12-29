@@ -109,7 +109,25 @@ fn mod_lines(item: &Value, key: &str, kind: LineKind) -> Vec<ListedLine> {
         .collect()
 }
 
-fn listed_item(item: &Value) -> ListedItem {
+/// Rareza como `frameType` clásico (0 normal, 1 mágico, 2 raro, 3 único, 4 gema, 5 currency). Manda el
+/// campo `rarity`: los objetos *Runeforged* llegan con `frameType` 13 aunque sean raros.
+#[must_use]
+pub fn frame_of(item: &Value) -> u8 {
+    match item["rarity"].as_str() {
+        Some("Normal") => 0,
+        Some("Magic") => 1,
+        Some("Rare") => 2,
+        Some("Unique") => 3,
+        _ => item["frameType"]
+            .as_u64()
+            .and_then(|f| u8::try_from(f).ok())
+            .unwrap_or(0),
+    }
+}
+
+/// Objeto de un anuncio (JSON `item` del trade), para dibujarlo.
+#[must_use]
+pub fn listed_item(item: &Value) -> ListedItem {
     let mut sections = Vec::new();
     let props: Vec<ListedLine> = item["properties"]
         .as_array()
@@ -169,10 +187,7 @@ fn listed_item(item: &Value) -> ListedItem {
     ListedItem {
         name: item["name"].as_str().unwrap_or_default().to_owned(),
         base: item["typeLine"].as_str().unwrap_or_default().to_owned(),
-        frame: item["frameType"]
-            .as_u64()
-            .and_then(|f| u8::try_from(f).ok())
-            .unwrap_or(0),
+        frame: frame_of(item),
         ilvl: item["ilvl"].as_u64().and_then(|n| u32::try_from(n).ok()),
         icon: item["icon"].as_str().map(str::to_owned),
         sections,
@@ -278,22 +293,18 @@ impl<H: Http> Client<H> {
         s.max(f)
     }
 
-    /// Una búsqueda y una lectura de los `FETCH_COUNT` más baratos. No envía nada si un límite lo impide.
-    pub fn search(
+    /// Una búsqueda: `(id, total, ids)`. No envía nada si un límite lo impide.
+    pub fn search_raw(
         &mut self,
-        q: &Query,
+        url: &str,
+        body: &str,
         now: u64,
-        rate: &dyn Fn(&str) -> Option<f64>,
-    ) -> Result<SearchResult, TradeError> {
-        if let Some(w) = self.wait_needed(now) {
+    ) -> Result<(String, u32, Vec<String>), TradeError> {
+        if let Err(w) = self.search.check(now) {
             return Err(TradeError::Wait(w));
         }
-        let started = std::time::Instant::now();
         self.search.record(now);
-        let resp = self
-            .http
-            .post_json(&q.search_url(), &q.to_json())
-            .map_err(|_| TradeError::Network)?;
+        let resp = self.http.post_json(url, body).map_err(|_| TradeError::Network)?;
         if let Some(block) = self.search.update(&resp, now)
             && resp.status == 429
         {
@@ -311,13 +322,52 @@ impl<H: Http> Client<H> {
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(0);
-        let ids: Vec<&str> = v["result"]
+        let ids = v["result"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .take(FETCH_COUNT)
+            .map(str::to_owned)
             .collect();
+        Ok((id, total, ids))
+    }
+
+    /// Una lectura de hasta `FETCH_COUNT` ids: el JSON tal cual. No envía nada si el límite lo impide.
+    pub fn fetch_raw(&mut self, query_id: &str, ids: &[String], now: u64) -> Result<String, TradeError> {
+        if let Err(w) = self.fetch.check(now) {
+            return Err(TradeError::Wait(w));
+        }
+        self.fetch.record(now);
+        let ids: Vec<String> = ids.iter().take(FETCH_COUNT).map(|s| url_segment(s)).collect();
+        let url = format!(
+            "{SITE}/api/trade2/fetch/{}?query={}&realm=poe2",
+            ids.join(","),
+            url_segment(query_id)
+        );
+        let resp = self.http.get(&url).map_err(|_| TradeError::Network)?;
+        if let Some(block) = self.fetch.update(&resp, now)
+            && resp.status == 429
+        {
+            return Err(TradeError::Wait(block));
+        }
+        if resp.status != 200 {
+            return Err(TradeError::Http(resp.status));
+        }
+        Ok(resp.body)
+    }
+
+    /// Una búsqueda y una lectura de los `FETCH_COUNT` más baratos. No envía nada si un límite lo impide.
+    pub fn search(
+        &mut self,
+        q: &Query,
+        now: u64,
+        rate: &dyn Fn(&str) -> Option<f64>,
+    ) -> Result<SearchResult, TradeError> {
+        if let Some(w) = self.wait_needed(now) {
+            return Err(TradeError::Wait(w));
+        }
+        let started = std::time::Instant::now();
+        let (id, total, ids) = self.search_raw(&q.search_url(), &q.to_json(), now)?;
         let link = q.link(&id);
         if ids.is_empty() {
             return Ok(SearchResult {
@@ -329,27 +379,9 @@ impl<H: Http> Client<H> {
         }
         // Reloj fresco para la lectura: la búsqueda puede haber tardado varios segundos.
         let now = now + started.elapsed().as_secs();
-        if let Err(w) = self.fetch.check(now) {
-            return Err(TradeError::Wait(w));
-        }
-        self.fetch.record(now);
-        let ids: Vec<String> = ids.iter().map(|s| url_segment(s)).collect();
-        let url = format!(
-            "{SITE}/api/trade2/fetch/{}?query={}&realm=poe2",
-            ids.join(","),
-            url_segment(&id)
-        );
-        let resp = self.http.get(&url).map_err(|_| TradeError::Network)?;
-        if let Some(block) = self.fetch.update(&resp, now)
-            && resp.status == 429
-        {
-            return Err(TradeError::Wait(block));
-        }
-        if resp.status != 200 {
-            return Err(TradeError::Http(resp.status));
-        }
+        let body = self.fetch_raw(&id, &ids, now)?;
         Ok(SearchResult {
-            listings: parse_fetch(&resp.body, rate)?,
+            listings: parse_fetch(&body, rate)?,
             id,
             total,
             link,

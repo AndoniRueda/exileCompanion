@@ -252,7 +252,9 @@ fn parse_range(s: &str) -> Option<(f64, f64)> {
 }
 
 /// Números de una línea, con signo, en orden.
-fn numbers(line: &str) -> Vec<f64> {
+/// Números de una línea de mod, en orden.
+#[must_use]
+pub fn numbers(line: &str) -> Vec<f64> {
     let mut out = Vec::new();
     let b = line.as_bytes();
     let mut i = 0;

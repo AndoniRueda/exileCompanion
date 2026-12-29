@@ -65,6 +65,67 @@ CREATE TABLE IF NOT EXISTS check_history (
     at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS check_history_base ON check_history (league, base, at);
+CREATE TABLE IF NOT EXISTS unique_price (
+    league TEXT NOT NULL,
+    name TEXT NOT NULL,
+    base TEXT NOT NULL,
+    value_ex REAL NOT NULL,
+    sparkline TEXT,
+    icon_url TEXT,
+    fetched_at INTEGER NOT NULL,
+    PRIMARY KEY (league, name, base)
+);
+CREATE TABLE IF NOT EXISTS stash_snapshot (
+    id INTEGER PRIMARY KEY,
+    league TEXT NOT NULL,
+    account TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    total_ex REAL NOT NULL,
+    appraised_pct REAL NOT NULL,
+    tabs_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS stash_item (
+    snapshot_id INTEGER NOT NULL,
+    listing_id TEXT NOT NULL,
+    tab TEXT NOT NULL,
+    x INTEGER NOT NULL,
+    y INTEGER NOT NULL,
+    w INTEGER NOT NULL,
+    h INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    base TEXT NOT NULL,
+    rarity TEXT NOT NULL,
+    stack INTEGER,
+    icon_url TEXT,
+    asked_amount REAL,
+    asked_currency TEXT,
+    value_ex REAL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (snapshot_id, listing_id)
+);
+CREATE TABLE IF NOT EXISTS appraisal (
+    league TEXT NOT NULL,
+    listing_id TEXT NOT NULL,
+    value_ex REAL,
+    min_ex REAL,
+    max_ex REAL,
+    reliability TEXT,
+    total INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (league, listing_id)
+);
+CREATE TABLE IF NOT EXISTS stash_local (
+    id INTEGER PRIMARY KEY,
+    league TEXT NOT NULL,
+    name TEXT NOT NULL,
+    base TEXT NOT NULL,
+    frame INTEGER NOT NULL,
+    w INTEGER NOT NULL,
+    h INTEGER NOT NULL,
+    icon_url TEXT,
+    value_ex REAL NOT NULL,
+    at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS source_state (
     source TEXT PRIMARY KEY,
     status TEXT NOT NULL,
@@ -127,6 +188,69 @@ pub struct CheckRecord {
     pub total: u32,
     pub at: Timestamp,
 }
+
+/// Snapshot del alijo (spec 004 FR-006).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotRec {
+    pub id: i64,
+    pub league: String,
+    pub account: String,
+    pub at: Timestamp,
+    pub total_ex: f64,
+    pub appraised_pct: f64,
+    /// `[{"name","total_ex","items"}]`.
+    pub tabs_json: String,
+}
+
+/// Objeto de un snapshot del alijo (solo tus anuncios: nada de terceros).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StashItemRec {
+    pub listing_id: String,
+    pub tab: String,
+    pub x: i64,
+    pub y: i64,
+    pub w: i64,
+    pub h: i64,
+    pub name: String,
+    pub base: String,
+    pub rarity: String,
+    pub stack: Option<i64>,
+    pub icon_url: Option<String>,
+    pub asked_amount: Option<f64>,
+    pub asked_currency: Option<String>,
+    pub value_ex: Option<f64>,
+    /// `exchange` | `unique` | `appraisal` | `asked`.
+    pub source: String,
+}
+
+/// Tasación de un objeto del alijo (se reutiliza 24 h, spec 004 FR-005).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppraisalRec {
+    pub value_ex: Option<f64>,
+    pub min_ex: Option<f64>,
+    pub max_ex: Option<f64>,
+    pub reliability: Option<String>,
+    pub total: u32,
+    pub at: Timestamp,
+}
+
+/// Objeto de una pestaña privada añadido a mano desde el price check (spec 004 US4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalItemRec {
+    pub id: i64,
+    pub name: String,
+    pub base: String,
+    /// `frameType` del trade (2 raro, 3 único…).
+    pub frame: i64,
+    pub w: i64,
+    pub h: i64,
+    pub icon_url: Option<String>,
+    pub value_ex: f64,
+    pub at: Timestamp,
+}
+
+/// Días que se conservan los snapshots del alijo.
+const SNAPSHOT_DAYS: i64 = 90;
 
 /// Días que se conserva el historial de price checks.
 const CHECK_HISTORY_DAYS: i64 = 90;
@@ -424,6 +548,244 @@ impl Cache {
             })
         })?
         .collect()
+    }
+
+    /// Sustituye los precios de únicos de la liga (spec 004 FR-005a). Una lista vacía no borra nada.
+    pub fn upsert_uniques(
+        &self,
+        league: &str,
+        items: &[crate::scout::UniquePrice],
+        at: Timestamp,
+    ) -> rusqlite::Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM unique_price WHERE league = ?1", params![league])?;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT OR REPLACE INTO unique_price (league, name, base, value_ex, sparkline, icon_url, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for u in items {
+                st.execute(params![
+                    league,
+                    u.name,
+                    u.base,
+                    u.value_ex,
+                    encode_series(&u.sparkline),
+                    u.icon_url,
+                    at.0
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(items.len())
+    }
+
+    /// Precio de un único: `(Exalted, icono, fecha)`.
+    pub fn unique_price(
+        &self,
+        league: &str,
+        name: &str,
+        base: &str,
+    ) -> rusqlite::Result<Option<(f64, Option<String>, Timestamp)>> {
+        self.conn
+            .query_row(
+                "SELECT value_ex, icon_url, fetched_at FROM unique_price WHERE league = ?1 AND name = ?2 AND base = ?3",
+                params![league, name, base],
+                |r| Ok((r.get(0)?, r.get(1)?, Timestamp(r.get(2)?))),
+            )
+            .optional()
+    }
+
+    /// Último refresco de los únicos de la liga.
+    pub fn uniques_fetched_at(&self, league: &str) -> rusqlite::Result<Option<Timestamp>> {
+        let v: Option<i64> = self.conn.query_row(
+            "SELECT MAX(fetched_at) FROM unique_price WHERE league = ?1",
+            params![league],
+            |r| r.get(0),
+        )?;
+        Ok(v.map(Timestamp))
+    }
+
+    /// Guarda un snapshot con sus objetos; devuelve su id. Borra los de hace más de 90 días.
+    pub fn save_snapshot(&self, s: &SnapshotRec, items: &[StashItemRec]) -> rusqlite::Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO stash_snapshot (league, account, at, total_ex, appraised_pct, tabs_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![s.league, s.account, s.at.0, s.total_ex, s.appraised_pct, s.tabs_json],
+        )?;
+        let id = tx.last_insert_rowid();
+        Self::insert_items(&tx, id, items)?;
+        let old = s.at.0 - SNAPSHOT_DAYS * 86_400;
+        tx.execute(
+            "DELETE FROM stash_item WHERE snapshot_id IN (SELECT id FROM stash_snapshot WHERE at < ?1)",
+            params![old],
+        )?;
+        tx.execute("DELETE FROM stash_snapshot WHERE at < ?1", params![old])?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn insert_items(tx: &rusqlite::Transaction<'_>, id: i64, items: &[StashItemRec]) -> rusqlite::Result<()> {
+        let mut st = tx.prepare_cached(
+            "INSERT OR REPLACE INTO stash_item (snapshot_id, listing_id, tab, x, y, w, h, name, base, rarity, stack, icon_url,
+                 asked_amount, asked_currency, value_ex, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        )?;
+        for i in items {
+            st.execute(params![
+                id,
+                i.listing_id,
+                i.tab,
+                i.x,
+                i.y,
+                i.w,
+                i.h,
+                i.name,
+                i.base,
+                i.rarity,
+                i.stack,
+                i.icon_url,
+                i.asked_amount,
+                i.asked_currency,
+                i.value_ex,
+                i.source
+            ])?;
+        }
+        Ok(())
+    }
+
+    /// Completa un snapshot tras tasar (totales y valores de sus objetos).
+    pub fn update_snapshot(&self, s: &SnapshotRec, items: &[StashItemRec]) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE stash_snapshot SET total_ex = ?2, appraised_pct = ?3, tabs_json = ?4 WHERE id = ?1",
+            params![s.id, s.total_ex, s.appraised_pct, s.tabs_json],
+        )?;
+        Self::insert_items(&tx, s.id, items)?;
+        tx.commit()
+    }
+
+    /// Snapshots de la cuenta en la liga, del más reciente al más antiguo.
+    pub fn snapshots(&self, league: &str, account: &str, limit: usize) -> rusqlite::Result<Vec<SnapshotRec>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT id, league, account, at, total_ex, appraised_pct, tabs_json FROM stash_snapshot
+             WHERE league = ?1 AND account = ?2 ORDER BY at DESC, id DESC LIMIT ?3",
+        )?;
+        st.query_map(
+            params![league, account, i64::try_from(limit).unwrap_or(100)],
+            |r| {
+                Ok(SnapshotRec {
+                    id: r.get(0)?,
+                    league: r.get(1)?,
+                    account: r.get(2)?,
+                    at: Timestamp(r.get(3)?),
+                    total_ex: r.get(4)?,
+                    appraised_pct: r.get(5)?,
+                    tabs_json: r.get(6)?,
+                })
+            },
+        )?
+        .collect()
+    }
+
+    pub fn snapshot_items(&self, id: i64) -> rusqlite::Result<Vec<StashItemRec>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT listing_id, tab, x, y, w, h, name, base, rarity, stack, icon_url, asked_amount, asked_currency, value_ex, source
+             FROM stash_item WHERE snapshot_id = ?1",
+        )?;
+        st.query_map(params![id], |r| {
+            Ok(StashItemRec {
+                listing_id: r.get(0)?,
+                tab: r.get(1)?,
+                x: r.get(2)?,
+                y: r.get(3)?,
+                w: r.get(4)?,
+                h: r.get(5)?,
+                name: r.get(6)?,
+                base: r.get(7)?,
+                rarity: r.get(8)?,
+                stack: r.get(9)?,
+                icon_url: r.get(10)?,
+                asked_amount: r.get(11)?,
+                asked_currency: r.get(12)?,
+                value_ex: r.get(13)?,
+                source: r.get(14)?,
+            })
+        })?
+        .collect()
+    }
+
+    /// Añade un objeto de pestaña privada; devuelve su id.
+    pub fn add_local_item(&self, league: &str, i: &LocalItemRec) -> rusqlite::Result<i64> {
+        self.conn.execute(
+            "INSERT INTO stash_local (league, name, base, frame, w, h, icon_url, value_ex, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                league, i.name, i.base, i.frame, i.w, i.h, i.icon_url, i.value_ex, i.at.0
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn local_items(&self, league: &str) -> rusqlite::Result<Vec<LocalItemRec>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT id, name, base, frame, w, h, icon_url, value_ex, at FROM stash_local WHERE league = ?1 ORDER BY id",
+        )?;
+        st.query_map(params![league], |r| {
+            Ok(LocalItemRec {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                base: r.get(2)?,
+                frame: r.get(3)?,
+                w: r.get(4)?,
+                h: r.get(5)?,
+                icon_url: r.get(6)?,
+                value_ex: r.get(7)?,
+                at: Timestamp(r.get(8)?),
+            })
+        })?
+        .collect()
+    }
+
+    pub fn remove_local_item(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM stash_local WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Tasación guardada de un anuncio (la usa quien decide si sigue vigente).
+    pub fn appraisal(&self, league: &str, listing_id: &str) -> rusqlite::Result<Option<AppraisalRec>> {
+        self.conn
+            .query_row(
+                "SELECT value_ex, min_ex, max_ex, reliability, total, at FROM appraisal WHERE league = ?1 AND listing_id = ?2",
+                params![league, listing_id],
+                |r| {
+                    Ok(AppraisalRec {
+                        value_ex: r.get(0)?,
+                        min_ex: r.get(1)?,
+                        max_ex: r.get(2)?,
+                        reliability: r.get(3)?,
+                        total: r.get(4)?,
+                        at: Timestamp(r.get(5)?),
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn put_appraisal(&self, league: &str, listing_id: &str, a: &AppraisalRec) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO appraisal (league, listing_id, value_ex, min_ex, max_ex, reliability, total, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![league, listing_id, a.value_ex, a.min_ex, a.max_ex, a.reliability, a.total, a.at.0],
+        )?;
+        self.conn.execute(
+            "DELETE FROM appraisal WHERE at < ?1",
+            params![a.at.0 - SNAPSHOT_DAYS * 86_400],
+        )?;
+        Ok(())
     }
 
     /// Hasta `days` medias diarias en Divine, de la más antigua a la más reciente.

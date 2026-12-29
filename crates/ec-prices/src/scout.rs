@@ -141,3 +141,104 @@ impl PriceSource for ScoutPrices<'_> {
         Ok(out)
     }
 }
+
+/// Precio de un único en poe2scout (spec 004 FR-005a). `value_ex` en Exalted.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct UniquePrice {
+    pub name: String,
+    pub base: String,
+    pub value_ex: f64,
+    /// Hasta 7 días, % acumulado respecto al más antiguo (como `PriceLine::sparkline`).
+    pub sparkline: Vec<f64>,
+    pub icon_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UniquePage {
+    #[serde(rename = "Pages", default)]
+    pages: u32,
+    #[serde(rename = "Items")]
+    items: Vec<UniqueItem>,
+}
+
+#[derive(Deserialize)]
+struct UniqueItem {
+    #[serde(rename = "Name")]
+    name: String,
+    #[serde(rename = "Type")]
+    base: String,
+    #[serde(rename = "CurrentPrice")]
+    current_price: Option<f64>,
+    #[serde(rename = "IconUrl", default)]
+    icon_url: Option<String>,
+    #[serde(rename = "PriceLogs", default)]
+    price_logs: Vec<Option<PriceLog>>,
+}
+
+/// Página de `Uniques/ByCategory`: precios en Exalted y nº de páginas.
+pub fn parse_uniques(json: &str) -> Result<(Vec<UniquePrice>, u32), SourceError> {
+    let p: UniquePage = serde_json::from_str(json).map_err(|e| SourceError::Schema(e.to_string()))?;
+    let out = p
+        .items
+        .into_iter()
+        .filter_map(|i| {
+            let value_ex = i.current_price.filter(|v| v.is_finite() && *v > 0.0)?;
+            let logs: Vec<f64> = i
+                .price_logs
+                .iter()
+                .flatten()
+                .map(|l| l.price)
+                .filter(|v| *v > 0.0)
+                .collect();
+            let sparkline = match logs.last() {
+                Some(old) if logs.len() > 1 => {
+                    crate::model::clean_series(logs.iter().rev().map(|v| (v / old - 1.0) * 100.0))
+                }
+                _ => Vec::new(),
+            };
+            Some(UniquePrice {
+                name: i.name,
+                base: i.base,
+                value_ex,
+                sparkline,
+                icon_url: i.icon_url,
+            })
+        })
+        .collect();
+    Ok((out, p.pages.max(1)))
+}
+
+/// Categorías de únicos (`Items/Categories` → `UniqueCategories[].ApiId`).
+pub fn parse_unique_categories(json: &str) -> Result<Vec<String>, SourceError> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| SourceError::Schema(e.to_string()))?;
+    let cats: Vec<String> = v["UniqueCategories"]
+        .as_array()
+        .ok_or_else(|| SourceError::Schema("sin UniqueCategories".into()))?
+        .iter()
+        .filter_map(|c| c["ApiId"].as_str().map(str::to_owned))
+        .collect();
+    Ok(cats)
+}
+
+/// Todos los únicos de la liga con precio (una petición por categoría y página de 200).
+pub fn fetch_uniques(http: &Http, league: &str) -> Result<Vec<UniquePrice>, SourceError> {
+    let base = format!("https://api.poe2scout.com/poe2/Leagues/{}", encode(league));
+    let cats = parse_unique_categories(&http.get_text(&format!("{base}/Items/Categories"))?)?;
+    let mut out = Vec::new();
+    for cat in cats {
+        let mut page = 1;
+        loop {
+            let url = format!(
+                "{base}/Uniques/ByCategory?category={}&page={page}&perPage=200",
+                encode(&cat)
+            );
+            let (items, pages) = parse_uniques(&http.get_text(&url)?)?;
+            out.extend(items);
+            if page >= pages || page >= 10 {
+                break;
+            }
+            page += 1;
+        }
+    }
+    Ok(out)
+}

@@ -4,6 +4,7 @@
 //! cabeceras `X-Rate-Limit-*` y `Retry-After` (constitución I). Nunca se guardan ni registran nombres
 //! de cuenta, de personaje ni mensajes de compra de otros jugadores.
 
+pub mod account;
 pub mod client;
 pub mod data;
 pub mod estimate;
@@ -11,7 +12,8 @@ pub mod http;
 pub mod limiter;
 pub mod query;
 
-pub use client::{Client, Listing, SearchResult};
+pub use account::{AccountQuery, Ids, Sale, asked_price, is_merchant, listed_to_item};
+pub use client::{Client, Listing, SearchResult, listed_item};
 pub use data::{StatIndex, TradeData};
 pub use estimate::{Estimate, Reliability, estimate};
 pub use http::{Http, NetError, Response, UreqHttp};

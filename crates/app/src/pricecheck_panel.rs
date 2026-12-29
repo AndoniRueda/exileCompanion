@@ -26,19 +26,19 @@ use crate::prices_view::fmt_num;
 use crate::state::GameState;
 
 const PANEL: Color32 = Color32::from_rgb(22, 19, 16);
-const BORDER: Color32 = Color32::from_rgb(90, 74, 42);
-const GOLD: Color32 = Color32::from_rgb(200, 160, 80);
-const TEXT: Color32 = Color32::from_rgb(220, 212, 196);
+pub(crate) const BORDER: Color32 = Color32::from_rgb(90, 74, 42);
+pub(crate) const GOLD: Color32 = Color32::from_rgb(200, 160, 80);
+pub(crate) const TEXT: Color32 = Color32::from_rgb(220, 212, 196);
 const WHITE: Color32 = Color32::from_rgb(240, 240, 240);
-const MUTED: Color32 = Color32::from_rgb(127, 127, 127);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(127, 127, 127);
 const STALE: Color32 = Color32::from_rgb(230, 180, 60);
-const UP: Color32 = Color32::from_rgb(120, 200, 120);
-const DOWN: Color32 = Color32::from_rgb(220, 110, 110);
+pub(crate) const UP: Color32 = Color32::from_rgb(120, 200, 120);
+pub(crate) const DOWN: Color32 = Color32::from_rgb(220, 110, 110);
 // Colores del juego.
-const UNIQUE: Color32 = Color32::from_rgb(175, 96, 37);
-const RARE: Color32 = Color32::from_rgb(255, 255, 119);
-const MAGIC: Color32 = Color32::from_rgb(136, 136, 255);
-const NORMAL: Color32 = Color32::from_rgb(200, 200, 200);
+pub(crate) const UNIQUE: Color32 = Color32::from_rgb(175, 96, 37);
+pub(crate) const RARE: Color32 = Color32::from_rgb(255, 255, 119);
+pub(crate) const MAGIC: Color32 = Color32::from_rgb(136, 136, 255);
+pub(crate) const NORMAL: Color32 = Color32::from_rgb(200, 200, 200);
 const CRAFTED: Color32 = Color32::from_rgb(180, 180, 255);
 const FRACTURED: Color32 = Color32::from_rgb(162, 145, 98);
 const DESECRATED: Color32 = Color32::from_rgb(160, 210, 160);
@@ -81,6 +81,8 @@ pub enum PanelAction {
     Close,
     Search(Box<Query>),
     Open(String),
+    /// Guardar el objeto con este valor (Exalted) en la pestaña privada local del alijo (spec 004 US4).
+    AddToStash(f64),
 }
 
 pub struct PriceCheckPanel {
@@ -105,11 +107,11 @@ pub struct PriceCheckPanel {
 
 /// Rectángulo en píxeles físicos.
 #[derive(Clone, Copy)]
-struct Px {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+pub(crate) struct Px {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 impl Px {
@@ -316,7 +318,6 @@ impl PriceCheckPanel {
                                     history,
                                 } => {
                                     let c = TradeCtx {
-                                        currency,
                                         currencies,
                                         icons,
                                         now,
@@ -385,14 +386,14 @@ impl PriceCheckPanel {
 }
 
 /// Fondo de la ventana: translúcido (se ve el juego detrás), como el panel de POE Overlay II.
-fn window_frame(s: f32) -> egui::Frame {
+pub(crate) fn window_frame(s: f32) -> egui::Frame {
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(6, 5, 4, 175))
         .inner_margin(10.0 * s)
 }
 
 /// Recuadro opaco para el contenido (el objeto, mensajes…).
-fn card<R>(ui: &mut egui::Ui, s: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub(crate) fn card<R>(ui: &mut egui::Ui, s: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
         .fill(Color32::from_rgba_unmultiplied(16, 13, 10, 245))
         .stroke(Stroke::new(1.0, BORDER))
@@ -407,7 +408,7 @@ fn card<R>(ui: &mut egui::Ui, s: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R
 
 /// Marco de la ventana al estilo del juego: doble filete dorado, esquinas reforzadas y rombos en el
 /// centro de los lados superior e inferior.
-fn ornament(ui: &egui::Ui, s: f32) {
+pub(crate) fn ornament(ui: &egui::Ui, s: f32) {
     let rect = ui.max_rect().expand(10.0 * s);
     let p = ui.ctx().layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
@@ -459,7 +460,7 @@ fn ornament(ui: &egui::Ui, s: f32) {
 }
 
 /// Botón ancho al estilo del juego (franja completa, marco dorado, versalitas). Devuelve si se pulsó.
-fn gold_button(ui: &mut egui::Ui, text: &str, enabled: bool, s: f32) -> bool {
+pub(crate) fn gold_button(ui: &mut egui::Ui, text: &str, enabled: bool, s: f32) -> bool {
     let w = ui.available_width();
     let h = 30.0 * s;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
@@ -506,7 +507,7 @@ fn gold_button(ui: &mut egui::Ui, text: &str, enabled: bool, s: f32) -> bool {
 }
 
 /// Mantiene viva (y oculta) una ventana ya creada.
-fn keep_hidden(ctx: &egui::Context, id: &str, title: &str, win: Option<(Px, f32)>) {
+pub(crate) fn keep_hidden(ctx: &egui::Context, id: &str, title: &str, win: Option<(Px, f32)>) {
     if let Some((r, ppp)) = win {
         ctx.show_viewport_immediate(
             ViewportId::from_hash_of(id),
@@ -516,7 +517,7 @@ fn keep_hidden(ctx: &egui::Context, id: &str, title: &str, win: Option<(Px, f32)
     }
 }
 
-fn builder(title: &str, r: Px, ppp: f32, visible: bool) -> ViewportBuilder {
+pub(crate) fn builder(title: &str, r: Px, ppp: f32, visible: bool) -> ViewportBuilder {
     ViewportBuilder::default()
         .with_title(title)
         .with_visible(visible)
@@ -531,7 +532,7 @@ fn builder(title: &str, r: Px, ppp: f32, visible: bool) -> ViewportBuilder {
 }
 
 /// Escala texto y espaciados del panel (FR-009a).
-fn scale_style(ui: &mut egui::Ui, s: f32) {
+pub(crate) fn scale_style(ui: &mut egui::Ui, s: f32) {
     let style = ui.style_mut();
     for font in style.text_styles.values_mut() {
         font.size *= s;
@@ -647,9 +648,9 @@ fn rarity_label(r: Rarity) -> &'static str {
 }
 
 /// Tamaños de letra a 1440 p (se multiplican por la escala del panel).
-const HEAD_SIZE: f32 = 20.0;
-const BODY_SIZE: f32 = 15.0;
-const SMALL_SIZE: f32 = 12.0;
+pub(crate) const HEAD_SIZE: f32 = 20.0;
+pub(crate) const BODY_SIZE: f32 = 15.0;
+pub(crate) const SMALL_SIZE: f32 = 12.0;
 
 /// Tono de la cabecera según la rareza, como en el juego (fondo, marco).
 fn banner_colors(text: Color32) -> (Color32, Color32) {
@@ -663,7 +664,7 @@ fn banner_colors(text: Color32) -> (Color32, Color32) {
 
 /// Cabecera como la del juego: banda oscura con marco doble, medallones en los extremos y el nombre (y
 /// la base) en versalitas con el color de la rareza.
-fn header(ui: &mut egui::Ui, name: Option<&str>, base: &str, color: Color32, s: f32) {
+pub(crate) fn header(ui: &mut egui::Ui, name: Option<&str>, base: &str, color: Color32, s: f32) {
     let (bg, frame) = banner_colors(color);
     let size = HEAD_SIZE * s;
     let lines = if name.is_some() { 2.0 } else { 1.0 };
@@ -932,7 +933,6 @@ fn fmt_box(v: Option<f64>) -> String {
 
 /// Contexto de dibujo común del panel de trade.
 struct TradeCtx<'a> {
-    currency: RefCurrency,
     currencies: &'a Currencies,
     icons: &'a mut IconTextures,
     now: f64,
@@ -1114,7 +1114,7 @@ fn trade(
     let s = c.s;
     card(ui, s, |ui| item_with_filters(ui, item, &mut st, actions, s));
     ui.add_space(6.0 * s);
-    let ex_per_div = c.currencies.get("divine").map_or(0.0, |d| d.ex);
+    let units = crate::units::Units::from_rates(|id| c.currencies.get(id).map(|x| x.ex));
     let ok = st.result.and_then(|r| r.as_ref().ok());
     // 1. Valor estimado: siempre, entre las estadísticas y la tabla.
     let est = ok.and_then(|r| {
@@ -1122,8 +1122,16 @@ fn trade(
         estimate(&prices)
     });
     let status = if st.searching { Some("Buscando…") } else { None };
-    estimate_box(ui, est.as_ref(), status, ex_per_div, &mut c);
-    history_line(ui, st.history, est.is_some(), ex_per_div, &c);
+    estimate_box(ui, est.as_ref(), status, units, &mut c);
+    history_line(ui, st.history, est.is_some(), units, &c);
+    if let Some(e) = est.as_ref().filter(|_| !st.searching)
+        && ui
+            .small_button(RichText::new("Añadir al alijo").size(SMALL_SIZE * s))
+            .on_hover_text("Para objetos de pestañas privadas: se suma al alijo con este valor")
+            .clicked()
+    {
+        actions.push(PanelAction::AddToStash(e.value_ex));
+    }
     ui.add_space(4.0 * s);
     // 2. Resultados de la búsqueda y enlace.
     ui.horizontal(|ui| {
@@ -1183,7 +1191,7 @@ fn history_line(
     ui: &mut egui::Ui,
     history: &[CheckRecord],
     has_current: bool,
-    ex_per_div: f64,
+    units: crate::units::Units,
     c: &TradeCtx<'_>,
 ) {
     let s = c.s;
@@ -1202,10 +1210,9 @@ fn history_line(
         .iter()
         .map(|r| {
             let age = time::format_age_es(time::age_secs(now, r.at));
-            let v = r.value_ex.map_or_else(
-                || "sin precio".to_owned(),
-                |v| format!("~{}", value_text(v, ex_per_div, c.currency)),
-            );
+            let v = r
+                .value_ex
+                .map_or_else(|| "sin precio".to_owned(), |v| units.text(v));
             format!("{age} {v}")
         })
         .collect::<Vec<_>>()
@@ -1234,7 +1241,7 @@ fn estimate_box(
     ui: &mut egui::Ui,
     e: Option<&Estimate>,
     status: Option<&str>,
-    ex_per_div: f64,
+    units: crate::units::Units,
     c: &mut TradeCtx<'_>,
 ) {
     let s = c.s;
@@ -1257,16 +1264,19 @@ fn estimate_box(
                     );
                     return;
                 };
-                // En Divine si vale al menos uno; si no, en Exalted.
-                let (amount, id) = if ex_per_div > 0.0 && e.value_ex >= ex_per_div {
-                    (e.value_ex / ex_per_div, "divine")
-                } else {
-                    (e.value_ex, "exalted")
-                };
+                // Exalted < 3 Chaos ≤ Chaos < 1 Divine ≤ Divine < 1 Mirror ≤ Mirror.
+                let (amount, id) = units.pick(e.value_ex);
                 ui.horizontal(|ui| {
                     ui.add_space((ui.available_width() / 2.0 - 50.0 * s).max(0.0));
+                    // «≈» con la tipografía normal: Fontin no lo trae y su «~» parece un guion.
                     ui.label(
-                        RichText::new(format!("~ {}", fmt_num(amount)))
+                        RichText::new("≈")
+                            .size(20.0 * s)
+                            .family(egui::FontFamily::Proportional)
+                            .color(WHITE),
+                    );
+                    ui.label(
+                        RichText::new(fmt_num(amount))
                             .size(20.0 * s)
                             .strong()
                             .color(WHITE),
@@ -1278,7 +1288,6 @@ fn estimate_box(
                     ec_trade::Reliability::Medium => STALE,
                     ec_trade::Reliability::Low => DOWN,
                 };
-                let cur = c.currency;
                 let mut job = egui::text::LayoutJob {
                     halign: Align::Center,
                     ..Default::default()
@@ -1288,15 +1297,10 @@ fn estimate_box(
                     color: col,
                     ..Default::default()
                 };
-                // El rango en la misma moneda que el valor (Divine si vale al menos uno).
-                let range_cur = if id == "divine" { RefCurrency::Divine } else { cur };
+                // El rango, en la moneda que toca a cada extremo.
                 job.append("Rango: ", 0.0, f(MUTED));
                 job.append(
-                    &format!(
-                        "{}–{}",
-                        value_text(e.min_ex, ex_per_div, range_cur),
-                        value_text(e.max_ex, ex_per_div, range_cur)
-                    ),
+                    &format!("{}–{}", units.text(e.min_ex), units.text(e.max_ex)),
                     0.0,
                     f(WHITE),
                 );
@@ -1491,7 +1495,7 @@ fn listings(
 }
 
 /// Objeto de un anuncio dibujado como en el juego.
-fn listed_item(ui: &mut egui::Ui, it: &ListedItem, s: f32) {
+pub(crate) fn listed_item(ui: &mut egui::Ui, it: &ListedItem, s: f32) {
     let name = (!it.name.is_empty()).then_some(it.name.as_str());
     header(ui, name, &it.base, frame_color(it.frame), s);
     if let Some(l) = it.ilvl {

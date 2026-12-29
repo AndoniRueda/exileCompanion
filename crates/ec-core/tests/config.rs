@@ -93,3 +93,19 @@ fn price_check_copy_chord() {
     assert!(text.contains("copy_chord = \"Ctrl+Alt+C\""), "{text}");
     assert_eq!(CopyChord::Plain.chord().to_string(), "Ctrl+C");
 }
+
+#[test]
+fn account_is_validated() {
+    use ec_core::config::{Config, valid_account};
+    assert!(valid_account("Me#1234"));
+    for bad in ["Me", "Me#12", "Me #1234", "#1234", "Me#12a4"] {
+        assert!(!valid_account(bad), "{bad}");
+    }
+    let (c, w) = Config::parse("account = \"Exile#0042\"\n");
+    assert_eq!(c.account.as_deref(), Some("Exile#0042"));
+    assert_eq!(w.len(), 0);
+    let (c, w) = Config::parse("account = \"bad\"\n");
+    assert_eq!(c.account, None);
+    assert_eq!(w.len(), 1);
+    assert_eq!(Config::default().hotkeys["stash.toggle"], "Alt+Shift+S");
+}

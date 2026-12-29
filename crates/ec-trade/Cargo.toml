@@ -11,6 +11,7 @@ ec-items.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

@@ -429,3 +429,120 @@ fn price_check_history_is_local_per_base_and_pruned() {
     );
     assert_eq!(c.check_history("Other", "Gold Ring", 10).unwrap(), vec![]);
 }
+
+#[test]
+fn uniques_snapshots_and_appraisals() {
+    use ec_prices::cache::{AppraisalRec, SnapshotRec, StashItemRec};
+    use ec_prices::scout::UniquePrice;
+    let (_d, c) = open();
+    let now = Timestamp(1_800_000_000);
+    let u = |n: &str, v: f64| UniquePrice {
+        name: n.into(),
+        base: "Utility Belt".into(),
+        value_ex: v,
+        sparkline: vec![0.0, 5.0],
+        icon_url: None,
+    };
+    c.upsert_uniques("L", &[u("Mageblood", 200_000.0)], now).unwrap();
+    assert_eq!(
+        c.unique_price("L", "Mageblood", "Utility Belt")
+            .unwrap()
+            .unwrap()
+            .0,
+        200_000.0
+    );
+    c.upsert_uniques("L", &[u("Other", 5.0)], now).unwrap();
+    assert_eq!(
+        c.unique_price("L", "Mageblood", "Utility Belt").unwrap(),
+        None,
+        "se sustituye la lista"
+    );
+    assert_eq!(c.upsert_uniques("L", &[], now).unwrap(), 0);
+    assert!(
+        c.unique_price("L", "Other", "Utility Belt").unwrap().is_some(),
+        "lista vacía no borra"
+    );
+
+    let item = |id: &str, v: Option<f64>| StashItemRec {
+        listing_id: id.into(),
+        tab: "~price 1 div".into(),
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+        name: "A".into(),
+        base: "B".into(),
+        rarity: "Rare".into(),
+        stack: None,
+        icon_url: None,
+        asked_amount: Some(1.0),
+        asked_currency: Some("divine".into()),
+        value_ex: v,
+        source: "asked".into(),
+    };
+    let mut s = SnapshotRec {
+        id: 0,
+        league: "L".into(),
+        account: "Me#1".into(),
+        at: now,
+        total_ex: 10.0,
+        appraised_pct: 0.0,
+        tabs_json: "[]".into(),
+    };
+    let id = c
+        .save_snapshot(&s, &[item("a", None), item("b", Some(3.0))])
+        .unwrap();
+    s.id = id;
+    s.appraised_pct = 50.0;
+    c.update_snapshot(&s, &[item("a", Some(7.0))]).unwrap();
+    let snaps = c.snapshots("L", "Me#1", 10).unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert!((snaps[0].appraised_pct - 50.0).abs() < 1e-9);
+    let items = c.snapshot_items(id).unwrap();
+    assert_eq!(
+        items.iter().find(|i| i.listing_id == "a").unwrap().value_ex,
+        Some(7.0)
+    );
+    // Snapshots de hace más de 90 días se borran al guardar uno nuevo.
+    let later = SnapshotRec {
+        at: Timestamp(now.0 + 91 * 86_400),
+        ..s.clone()
+    };
+    c.save_snapshot(&later, &[]).unwrap();
+    assert_eq!(c.snapshots("L", "Me#1", 10).unwrap().len(), 1);
+    assert_eq!(c.snapshot_items(id).unwrap(), vec![]);
+
+    let a = AppraisalRec {
+        value_ex: Some(4.0),
+        min_ex: Some(3.0),
+        max_ex: Some(5.0),
+        reliability: Some("Media".into()),
+        total: 9,
+        at: now,
+    };
+    c.put_appraisal("L", "a", &a).unwrap();
+    assert_eq!(c.appraisal("L", "a").unwrap(), Some(a));
+    assert_eq!(c.appraisal("L", "zz").unwrap(), None);
+}
+
+#[test]
+fn local_stash_items() {
+    use ec_prices::cache::LocalItemRec;
+    let (_d, c) = open();
+    let rec = LocalItemRec {
+        id: 0,
+        name: "Doom Shell".into(),
+        base: "Vaal Cuirass".into(),
+        frame: 2,
+        w: 2,
+        h: 3,
+        icon_url: None,
+        value_ex: 40.0,
+        at: Timestamp(1),
+    };
+    let id = c.add_local_item("L", &rec).unwrap();
+    assert_eq!(c.local_items("L").unwrap().len(), 1);
+    assert_eq!(c.local_items("Other").unwrap().len(), 0);
+    c.remove_local_item(id).unwrap();
+    assert_eq!(c.local_items("L").unwrap().len(), 0);
+}

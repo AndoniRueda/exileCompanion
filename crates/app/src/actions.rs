@@ -10,6 +10,10 @@ pub const DEMO_PANEL: ActionId = ActionId("overlay.demo_panel");
 pub const PRICE_CHECK: ActionId = ActionId("pricecheck.run");
 /// Esc mientras el panel del price check está abierto (atajo temporal, sin configuración).
 pub const PRICE_CHECK_CLOSE: ActionId = ActionId("pricecheck.close");
+/// Ventana del alijo sobre el juego (spec 004 FR-003a).
+pub const STASH_TOGGLE: ActionId = ActionId("stash.toggle");
+/// Esc con la ventana del alijo abierta (atajo temporal, sin configuración).
+pub const STASH_CLOSE: ActionId = ActionId("stash.close");
 /// Solo desde el menú del icono junto al reloj; no admite atajo.
 pub const QUIT: ActionId = ActionId("app.quit");
 
@@ -38,6 +42,12 @@ pub fn registry() -> ActionRegistry {
         label_es: "Price check del objeto bajo el cursor",
         default_chord: Some("Alt+D"),
         opens_panel: false,
+    });
+    r.register(ActionSpec {
+        id: STASH_TOGGLE,
+        label_es: "Alijo sobre el juego",
+        default_chord: Some("Alt+Shift+S"),
+        opens_panel: true,
     });
     r
 }

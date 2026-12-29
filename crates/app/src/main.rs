@@ -12,8 +12,12 @@ mod panel;
 mod pricecheck;
 mod pricecheck_panel;
 mod prices_view;
+mod stash;
+mod stash_view;
+mod stash_window;
 mod state;
 mod tray;
+mod units;
 
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
@@ -33,6 +37,15 @@ use panel::{Panel, PanelOutcome};
 use pricecheck::{CopyError, Reply, TradeRequest, Worker};
 use pricecheck_panel::{Currencies, Currency, PanelAction, PriceCheckPanel, View as PcView};
 use state::AppState;
+
+/// Títulos de las ventanas que se dibujan sobre el juego.
+const OVERLAY_TITLES: [&str; 5] = [
+    "exileCompanion overlay",
+    "exileCompanion panel",
+    "exileCompanion price check",
+    "exileCompanion objeto",
+    "exileCompanion alijo",
+];
 
 struct Args {
     minimized: bool,
@@ -83,6 +96,14 @@ struct App {
     rates: (f64, Currencies),
     /// Número de la última petición al trade (para ignorar respuestas atrasadas).
     pc_seq: u64,
+    /// Alijo (spec 004): estado compartido por la pestaña y la ventana sobre el juego.
+    stash: stash::StashState,
+    stash_win: stash_window::StashWindow,
+    stash_icons: icons::IconTextures,
+    /// Número de la última petición del alijo.
+    stash_seq: u64,
+    /// Solo en depuración (`EXILE_FAKE_STASH`): datos de prueba que no deben guardarse en la configuración.
+    no_save: bool,
     /// Reposo: desde cuándo (s, reloj de egui) no hay ventana principal ni panel; `None` = recortado o activo.
     idle_since: Option<f64>,
     refresher: Option<Refresher>,
@@ -113,6 +134,8 @@ impl App {
                 AppEvent::Action(a) if *a == actions::QUIT => self.quit(ctx),
                 AppEvent::Action(a) if *a == actions::PRICE_CHECK => self.on_price_check(),
                 AppEvent::Action(a) if *a == actions::PRICE_CHECK_CLOSE => self.close_price_check(),
+                AppEvent::Action(a) if *a == actions::STASH_TOGGLE => self.toggle_stash_window(),
+                AppEvent::Action(a) if *a == actions::STASH_CLOSE => self.close_stash_window(),
                 _ => {}
             }
             let before = (
@@ -127,6 +150,12 @@ impl App {
             if before != after {
                 tracing::info!(estado = ?after.0, overlay_visible = after.1, "juego");
             }
+            // Alt+Tab a otra aplicación cierra el panel del price check (como POE Overlay II); con una
+            // herramienta de captura delante se queda, para poder hacer la captura.
+            if matches!(ev, AppEvent::Game(events::GameEvent::Background)) && self.pc_panel.is_open() {
+                self.pc_panel.had_focus = false;
+                self.close_price_check();
+            }
             if t.close_panel {
                 self.close_panel(false);
                 // El panel del price check NO se cierra al perder el juego el foco (p. ej. al abrir los
@@ -134,12 +163,8 @@ impl App {
             }
             if let Some(h) = &mut self.hotkeys {
                 h.set_active(self.state.game.hotkeys_active());
-                // Esc solo se captura con el juego delante: fuera de él, Esc es de la otra aplicación.
-                h.set_escape(
-                    self.pc_panel.is_open() && self.state.game.hotkeys_active(),
-                    actions::PRICE_CHECK_CLOSE,
-                );
             }
+            self.update_escape();
             if t.game_started {
                 tracing::info!("juego en marcha");
                 self.send_refresh(Command::GameStarted);
@@ -229,10 +254,8 @@ impl App {
         // Hace falta un pase de ui() para que la ventana del panel desaparezca (también con la principal oculta).
         self.paint_while_hidden = true;
         self.pc_panel.had_focus = false;
-        self.state.game.panel_open = self.panel.is_open();
-        if let Some(h) = &mut self.hotkeys {
-            h.set_escape(false, actions::PRICE_CHECK_CLOSE);
-        }
+        self.state.game.panel_open = self.panel.is_open() || self.stash_win.open;
+        self.update_escape();
         if refocus && let Some(hwnd) = ec_win::game_window::find_poe2() {
             ec_win::game_window::focus(hwnd);
         }
@@ -242,9 +265,259 @@ impl App {
         let anchor = ec_win::input::cursor_pos().unwrap_or((0, 0));
         self.pc_panel.open(view, anchor, auto_close.then_some(now + 2.0));
         self.state.game.panel_open = true;
+        self.update_escape();
+    }
+
+    /// Esc solo se captura con el juego delante (fuera de él es de la otra aplicación) y va a la ventana
+    /// de encima: el price check antes que el alijo.
+    fn update_escape(&mut self) {
         let active = self.state.game.hotkeys_active();
+        let target = if self.pc_panel.is_open() {
+            Some(actions::PRICE_CHECK_CLOSE)
+        } else if self.stash_win.open {
+            Some(actions::STASH_CLOSE)
+        } else {
+            None
+        };
         if let Some(h) = &mut self.hotkeys {
-            h.set_escape(active, actions::PRICE_CHECK_CLOSE);
+            match target {
+                Some(a) if active => h.set_escape(true, a),
+                _ => h.set_escape(false, actions::PRICE_CHECK_CLOSE),
+            }
+        }
+    }
+
+    fn toggle_stash_window(&mut self) {
+        if self.stash_win.open {
+            self.close_stash_window();
+        } else if self.state.game.hotkeys_active() {
+            self.stash_win.open = true;
+            self.stash_win.had_focus = false;
+            self.state.game.panel_open = true;
+            self.ensure_stash_loaded();
+            self.paint_while_hidden = true;
+            self.update_escape();
+        }
+    }
+
+    fn close_stash_window(&mut self) {
+        if !self.stash_win.open {
+            return;
+        }
+        self.stash_win.open = false;
+        self.stash_icons.clear();
+        self.paint_while_hidden = true;
+        self.state.game.panel_open = self.panel.is_open() || self.pc_panel.is_open();
+        self.update_escape();
+        if std::mem::take(&mut self.stash_win.had_focus)
+            && let Some(hwnd) = ec_win::game_window::find_poe2()
+        {
+            ec_win::game_window::focus(hwnd);
+        }
+    }
+
+    /// La primera vez que se ve el alijo, el último snapshot guardado (sin red).
+    fn reload_local(&mut self) {
+        let league = self.config.league.clone().unwrap_or_default();
+        let recs = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.local_items(&league).ok())
+            .unwrap_or_default();
+        self.stash.set_local(recs);
+    }
+
+    fn ensure_stash_loaded(&mut self) {
+        if self.stash.loaded_once {
+            return;
+        }
+        self.reload_local();
+        if let (Some(league), Some(account)) = (self.config.league.as_deref(), self.config.account.as_deref())
+        {
+            self.stash.load_last(self.cache.as_ref(), league, account);
+        }
+    }
+
+    fn stash_prices_revalue(&mut self) {
+        let rates = self.currency_rates();
+        let league = self.config.league.clone().unwrap_or_default();
+        let p = stash::CachePrices {
+            cache: self.cache.as_ref(),
+            league: &league,
+            rates: &rates,
+            now: time::Timestamp::now(),
+        };
+        self.stash.revalue(&p);
+    }
+
+    fn run_stash(&mut self, cmd: stash_view::StashCommand) {
+        use stash_view::StashCommand as C;
+        let league = self.config.league.clone();
+        match cmd {
+            C::SetAccount(a) => {
+                tracing::info!("alijo: cuenta configurada");
+                self.config.account = Some(a);
+                self.save_config();
+                self.stash = stash::StashState::default();
+                self.ensure_stash_loaded();
+            }
+            C::Refresh => {
+                let (Some(league), Some(account)) = (league, self.config.account.clone()) else {
+                    return;
+                };
+                self.stash_seq += 1;
+                self.stash.start(self.stash_seq);
+                if let Some(w) = &self.pricecheck {
+                    w.trade(TradeRequest::Stash {
+                        seq: self.stash_seq,
+                        league,
+                        account,
+                    });
+                }
+            }
+            C::Appraise | C::AppraiseLow => {
+                let Some(league) = league else { return };
+                let items = self.stash.to_appraise(matches!(cmd, C::AppraiseLow));
+                if items.is_empty() {
+                    return;
+                }
+                self.stash.appraising = Some(stash::Appraising {
+                    total: items.len(),
+                    ..Default::default()
+                });
+                let rates = self.currency_rates();
+                if let Some(w) = &self.pricecheck {
+                    w.trade(TradeRequest::Appraise {
+                        seq: self.stash.seq,
+                        league,
+                        items,
+                        rates,
+                    });
+                }
+            }
+            C::RemoveLocal(id) => {
+                if let Some(c) = &self.cache
+                    && let Err(e) = c.remove_local_item(id)
+                {
+                    tracing::warn!(%e, "alijo: no se pudo quitar el objeto");
+                }
+                self.reload_local();
+            }
+            C::StopAppraise => {
+                self.stash.appraising = None;
+                if let Some(w) = &self.pricecheck {
+                    w.trade(TradeRequest::StopAppraise);
+                }
+            }
+        }
+    }
+
+    /// «Añadir al alijo» del price check: el objeto del panel, con su valor estimado, a la pestaña local.
+    fn add_to_stash(&mut self, value_ex: f64) {
+        let Some(PcView::Trade { item, result, .. }) = &self.pc_panel.view else {
+            return;
+        };
+        let (w, h) = stash::size_for_class(&item.class);
+        let frame = match item.rarity {
+            ec_items::Rarity::Magic => 1,
+            ec_items::Rarity::Rare => 2,
+            ec_items::Rarity::Unique => 3,
+            _ => 0,
+        };
+        // El icono de un anuncio de la misma base (el texto copiado no lo trae).
+        let icon = result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(|r| r.listings.iter().find_map(|l| l.item.icon.clone()));
+        let rec = ec_prices::cache::LocalItemRec {
+            id: 0,
+            name: item.name.clone().unwrap_or_default(),
+            base: item.base.clone(),
+            frame,
+            w: i64::from(w),
+            h: i64::from(h),
+            icon_url: icon,
+            value_ex,
+            at: time::Timestamp::now(),
+        };
+        let league = self.config.league.clone().unwrap_or_default();
+        match self.cache.as_ref().map(|c| c.add_local_item(&league, &rec)) {
+            Some(Ok(_)) => {
+                tracing::info!("alijo: objeto añadido a la pestaña local");
+                // Si el alijo aún no se había cargado, se carga (ya con lo local); si no, solo lo local.
+                if self.stash.loaded_once {
+                    self.reload_local();
+                } else {
+                    self.ensure_stash_loaded();
+                }
+                self.close_price_check();
+            }
+            Some(Err(e)) => tracing::warn!(%e, "alijo: no se pudo añadir el objeto"),
+            None => {}
+        }
+    }
+
+    fn on_stash_reply(&mut self, r: Reply) {
+        let league = self.config.league.clone().unwrap_or_default();
+        let account = self.config.account.clone().unwrap_or_default();
+        match r {
+            Reply::StashProgress { seq, read, total } if seq == self.stash.seq => {
+                self.stash.loading = Some((read, total));
+                self.stash.load_wait = None;
+            }
+            Reply::StashListings(seq, results) if seq == self.stash.seq => {
+                self.stash.add_listings(&results);
+                self.stash_prices_revalue();
+            }
+            Reply::StashError(seq, e) if seq == self.stash.seq => {
+                tracing::warn!(%e, "alijo: error del trade");
+                self.stash.errors.push(e);
+            }
+            Reply::StashWait(seq, w) if seq == self.stash.seq => {
+                self.stash.loading = None;
+                // Mientras tanto se sigue viendo lo último guardado.
+                if self.stash.items.is_empty() {
+                    let league = self.config.league.clone().unwrap_or_default();
+                    let account = self.config.account.clone().unwrap_or_default();
+                    self.stash.load_last(self.cache.as_ref(), &league, &account);
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let at = Self::rates_clock() + w as f64 + 1.0;
+                self.stash.retry_at = Some(at);
+            }
+            Reply::StashDone(seq) if seq == self.stash.seq => {
+                self.stash_prices_revalue();
+                self.stash.finish(self.cache.as_ref(), &league, &account);
+                tracing::info!(objetos = self.stash.items.len(), "alijo: actualizado");
+            }
+            Reply::Appraised {
+                seq,
+                id,
+                result,
+                total,
+            } if seq == self.stash.seq => {
+                let est = match result {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::info!(%e, "alijo: tasación no completada");
+                        None
+                    }
+                };
+                self.stash
+                    .on_appraised(self.cache.as_ref(), &league, &id, est, total);
+                self.stash_prices_revalue();
+                self.stash.update_snapshot(self.cache.as_ref(), &league, &account);
+            }
+            Reply::Waiting(seq, w) if seq == self.stash.seq => {
+                #[allow(clippy::cast_precision_loss)]
+                let until = Self::rates_clock() + w as f64;
+                if self.stash.loading.is_some() {
+                    self.stash.load_wait = Some(until);
+                } else if let Some(a) = &mut self.stash.appraising {
+                    a.waiting_until = Some(until);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -275,6 +548,12 @@ impl App {
         self.rates.1.clone()
     }
 
+    /// Monedas en que se muestran los valores (Exalted, Chaos, Divine, Mirror).
+    fn units(&mut self) -> units::Units {
+        let c = self.currencies();
+        units::Units::from_rates(|id| c.get(id).map(|x| x.ex))
+    }
+
     /// Exalted por unidad de cada moneda (lo que necesita el hilo del trade).
     fn currency_rates(&mut self) -> HashMap<String, f64> {
         let mut r: HashMap<String, f64> = self.currencies().into_iter().map(|(k, c)| (k, c.ex)).collect();
@@ -293,7 +572,12 @@ impl App {
     /// usa (una vez por periodo de reposo). Con la app en uso no se toca.
     fn maybe_trim_memory(&mut self, ctx: &egui::Context, now: f64) {
         const IDLE: f64 = 60.0;
-        let busy = !self.main_hidden || self.pc_panel.is_open() || self.panel.is_open();
+        let busy = !self.main_hidden
+            || self.pc_panel.is_open()
+            || self.panel.is_open()
+            || self.stash_win.open
+            || self.stash.busy()
+            || self.stash.appraising.is_some();
         if busy {
             self.idle_since = Some(now);
             return;
@@ -318,6 +602,16 @@ impl App {
         }
         for r in replies {
             match r {
+                r @ (Reply::StashProgress { .. }
+                | Reply::StashListings(..)
+                | Reply::StashError(..)
+                | Reply::StashDone(_)
+                | Reply::StashWait(..)
+                | Reply::Appraised { .. }
+                | Reply::Waiting(..)) => {
+                    self.paint_while_hidden = true;
+                    self.on_stash_reply(r);
+                }
                 Reply::Copied(Ok(item)) => self.on_item(*item, now),
                 Reply::Copied(Err(CopyError::NoItem)) => {
                     self.open_price_check(
@@ -579,6 +873,7 @@ impl App {
                     self.save_config();
                 }
             }
+            UiCommand::Stash(c) => self.run_stash(c),
             UiCommand::SetCopyChord(c) => {
                 self.config.price_check.copy_chord = c;
                 self.save_config();
@@ -603,6 +898,9 @@ impl App {
     }
 
     fn save_config(&self) {
+        if self.no_save {
+            return;
+        }
         if let Err(e) = self.config.save(&self.paths.config_file()) {
             tracing::warn!(%e, "no se pudo guardar la configuración");
         }
@@ -637,16 +935,30 @@ impl eframe::App for App {
         // Las respuestas del price check llegan aunque la ventana principal esté oculta.
         let now = ctx.input(|i| i.time);
         self.handle_pricecheck_replies(now);
+        // Alijo: reintento automático cuando termina la espera que pidió el trade.
+        if let Some(at) = self.stash.retry_at {
+            let left = at - Self::rates_clock();
+            if left <= 0.0 {
+                self.stash.retry_at = None;
+                self.run_stash(stash_view::StashCommand::Refresh);
+            } else {
+                // Cuenta atrás visible y despertar a tiempo (también con la ventana oculta).
+                self.paint_while_hidden = true;
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(left.min(1.0)));
+            }
+        }
         // Con la ventana oculta eframe no llama a ui(); lo pedimos solo cuando hay algo nuevo que pintar
         // (pedirlo siempre provoca un bucle de repintado a ~9 fps). Con el panel del price check abierto
         // sí hace falta en cada frame (se redibuja cada 100 ms solo mientras está abierto).
-        let pc_open = self.pc_panel.is_open();
+        let pc_open = self.pc_panel.is_open() || self.stash_win.open;
         self.maybe_trim_memory(ctx, now);
         if self.main_hidden && (std::mem::take(&mut self.paint_while_hidden) || pc_open) {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
         }
     }
 
+    // Un frame: ventana principal y las ventanas sobre el juego, en orden de dibujo.
+    #[allow(clippy::too_many_lines)]
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
@@ -659,6 +971,16 @@ impl eframe::App for App {
 
         if !self.main_hidden {
             let mut commands = Vec::new();
+            if self.window.tab == main_window::Tab::Alijo {
+                self.ensure_stash_loaded();
+            }
+            let units = self.units();
+            let sargs = stash_window::Args {
+                account: self.config.account.as_deref(),
+                league: self.config.league.as_deref(),
+                units,
+                epoch: Self::rates_clock(),
+            };
             let view = View {
                 state: &self.state,
                 config: &self.config,
@@ -670,7 +992,13 @@ impl eframe::App for App {
                 cache: self.cache.as_ref(),
                 last_fetch: self.last_fetch,
             };
-            self.window.ui(ui, &view, &mut commands);
+            self.window.ui(
+                ui,
+                &view,
+                (&mut self.stash, &mut self.stash_icons),
+                &sargs,
+                &mut commands,
+            );
             for c in commands {
                 self.run_command(c);
             }
@@ -718,6 +1046,7 @@ impl eframe::App for App {
             for a in acts {
                 match a {
                     PanelAction::Close => self.close_price_check(),
+                    PanelAction::AddToStash(value_ex) => self.add_to_stash(value_ex),
                     PanelAction::Open(url) => {
                         if let Err(e) = ec_win::shell::open_trade_url(&url) {
                             tracing::warn!(%e, "no se pudo abrir el navegador");
@@ -744,6 +1073,39 @@ impl eframe::App for App {
             }
         }
 
+        // Alijo sobre el juego (siempre: cerrado mantiene su ventana oculta).
+        {
+            let units = if self.stash_win.open {
+                self.units()
+            } else {
+                units::Units::default()
+            };
+            let args = stash_window::Args {
+                account: self.config.account.as_deref(),
+                league: self.config.league.as_deref(),
+                units,
+                epoch: Self::rates_clock(),
+            };
+            let acts = self.stash_win.show(
+                &ctx,
+                &self.state.game,
+                &mut self.stash,
+                &mut self.stash_icons,
+                &args,
+            );
+            for a in acts {
+                match a {
+                    stash_window::WindowAction::Close => self.close_stash_window(),
+                    stash_window::WindowAction::Stash(c) => self.run_stash(c),
+                }
+            }
+        }
+
+        // Las ventanas sobre el juego no salen en Alt+Tab (solo la ventana principal).
+        for title in OVERLAY_TITLES {
+            let _ = ec_win::window_style::hide_from_alt_tab(title);
+        }
+
         if self.panel.show(&ctx, &self.state.game) == PanelOutcome::ClosedByUser {
             self.state.game.panel_open = false;
             if let Some(hwnd) = ec_win::game_window::find_poe2() {
@@ -755,6 +1117,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.window.icons.shutdown();
         self.pc_panel.shutdown();
+        self.stash_icons.shutdown();
         self.save_config();
         tracing::info!("salida");
     }
@@ -880,6 +1243,9 @@ fn main() -> eframe::Result {
             let pc_icon_ctx = cc.egui_ctx.clone();
             let pc_icons =
                 ec_icons::IconService::new(paths.icons_dir(), move || pc_icon_ctx.request_repaint());
+            let st_icon_ctx = cc.egui_ctx.clone();
+            let st_icons =
+                ec_icons::IconService::new_large(paths.icons_dir(), move || st_icon_ctx.request_repaint());
             let mut app = App {
                 paths,
                 config,
@@ -903,6 +1269,11 @@ fn main() -> eframe::Result {
                 pc_panel: PriceCheckPanel::new(icons::IconTextures::new(Some(pc_icons))),
                 rates: (0.0, HashMap::new()),
                 pc_seq: 0,
+                stash: stash::StashState::default(),
+                stash_win: stash_window::StashWindow::default(),
+                stash_icons: icons::IconTextures::new(Some(st_icons)),
+                stash_seq: 0,
+                no_save: false,
                 // Recién arrancada y oculta también cuenta como reposo.
                 idle_since: Some(0.0),
                 refresher,
@@ -914,8 +1285,28 @@ fn main() -> eframe::Result {
             app.update_last_fetch();
             // Solo en builds de depuración: `EXILE_START_TAB=precios` abre esa pestaña (pruebas visuales).
             #[cfg(debug_assertions)]
-            if std::env::var("EXILE_START_TAB").is_ok_and(|v| v == "precios") {
-                app.window.tab = main_window::Tab::Precios;
+            // `EXILE_FAKE_STASH=<fetch.json>`: alijo de prueba sin red (y sin guardar la configuración).
+            #[cfg(debug_assertions)]
+            if let Ok(path) = std::env::var("EXILE_FAKE_STASH")
+                && let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+            {
+                app.no_save = true;
+                app.config.account = Some("Prueba#0000".into());
+                app.stash.loaded_once = true;
+                app.stash
+                    .add_listings(v["result"].as_array().map_or(&[][..], Vec::as_slice));
+                app.stash_prices_revalue();
+            }
+            // `EXILE_STASH_REFRESH=1`: pulsa Actualizar en el alijo al arrancar (pruebas sin clics).
+            #[cfg(debug_assertions)]
+            if std::env::var("EXILE_STASH_REFRESH").is_ok_and(|v| v == "1") {
+                app.run_stash(stash_view::StashCommand::Refresh);
+            }
+            match std::env::var("EXILE_START_TAB").as_deref() {
+                Ok("precios") => app.window.tab = main_window::Tab::Precios,
+                Ok("alijo") => app.window.tab = main_window::Tab::Alijo,
+                _ => {}
             }
             Ok(Box::new(app))
         }),

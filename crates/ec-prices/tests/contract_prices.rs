@@ -110,3 +110,16 @@ fn seven_day_series_from_both_sources() {
         }
     }
 }
+
+#[test]
+fn scout_uniques_and_categories() {
+    let (u, pages) = scout::parse_uniques(include_str!("fixtures/scout/uniques-accessory.json")).unwrap();
+    assert_eq!(pages, 20);
+    let mageblood = u.iter().find(|x| x.name == "Mageblood").unwrap();
+    assert_eq!(mageblood.base, "Utility Belt");
+    assert!(mageblood.value_ex > 10_000.0, "en Exalted");
+    assert!(mageblood.sparkline.len() <= 7);
+    let cats = scout::parse_unique_categories(include_str!("fixtures/scout/item-categories.json")).unwrap();
+    assert!(cats.contains(&"armour".to_owned()) && cats.contains(&"accessory".to_owned()));
+    assert!(scout::parse_uniques("{").is_err());
+}
