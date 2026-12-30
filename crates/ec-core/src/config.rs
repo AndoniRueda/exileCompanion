@@ -98,6 +98,96 @@ pub struct OverlayConfig {
     pub panels: BTreeMap<String, PanelPos>,
 }
 
+/// Mejoras de build (spec 006): dónde está PoB2, la última build y la guía.
+/// Presupuesto (fase 4c): cantidad en una moneda del trade (`exalted`, `chaos` o `divine`); 0 = sin límite.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BudgetConfig {
+    pub amount: f64,
+    pub currency: String,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            amount: 0.0,
+            currency: "divine".to_owned(),
+        }
+    }
+}
+
+/// Monedas admitidas en el presupuesto.
+pub const BUDGET_CURRENCIES: [&str; 3] = ["exalted", "chaos", "divine"];
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BuildConfig {
+    /// Carpeta de Path of Building 2 elegida por el usuario (si no, se busca sola).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pob2_dir: Option<String>,
+    /// Ruta del XML de la última build, o `"code"` si se pegó un código.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_build: Option<String>,
+    /// Ruta de la guía (`.build` o XML de PoB2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
+    /// Guía como build de PoB2 (fase 4b): `"code"` (código pegado, guardado aparte) o la ruta de un XML.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guide_source: Option<String>,
+    /// Build elegida a mano como «Actual»; sin ella, la del personaje importada más reciente.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub character_build: Option<String>,
+    /// Etapa elegida por guía (clave de la guía → índice).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub guide_stage: BTreeMap<String, usize>,
+    /// Skill principal elegida por build (nombre del archivo de la build → skill). Sin ella, la de la
+    /// guía y, si no, la de PoB2.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub main_skill: BTreeMap<String, String>,
+    /// Situaciones de combate marcadas por build (nombre del archivo → opción de PoB2 → valor).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub combat: BTreeMap<String, BTreeMap<String, f64>>,
+    /// Presupuesto global y por slot (fase 4c).
+    pub budget: BudgetConfig,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub budget_slot: BTreeMap<String, BudgetConfig>,
+    /// Comparar con la build en el price check (Alt+D).
+    pub compare_in_price_check: bool,
+}
+
+impl Default for BuildConfig {
+    fn default() -> Self {
+        Self {
+            pob2_dir: None,
+            last_build: None,
+            guide: None,
+            guide_source: None,
+            character_build: None,
+            guide_stage: BTreeMap::new(),
+            main_skill: BTreeMap::new(),
+            combat: BTreeMap::new(),
+            budget: BudgetConfig::default(),
+            budget_slot: BTreeMap::new(),
+            compare_in_price_check: true,
+        }
+    }
+}
+
+fn parse_budget(v: &toml::Value) -> Option<BudgetConfig> {
+    let amount = v.get("amount").and_then(|a| {
+        a.as_float().or_else(|| {
+            a.as_integer().map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let f = i as f64;
+                f
+            })
+        })
+    })?;
+    let currency = v.get("currency").and_then(toml::Value::as_str)?;
+    (amount >= 0.0 && amount.is_finite() && BUDGET_CURRENCIES.contains(&currency)).then(|| BudgetConfig {
+        amount,
+        currency: currency.to_owned(),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Config {
     pub schema: i64,
@@ -113,6 +203,7 @@ pub struct Config {
     pub hotkeys: BTreeMap<String, String>,
     pub overlay: OverlayConfig,
     pub price_check: PriceCheckConfig,
+    pub build: BuildConfig,
 }
 
 impl Default for Config {
@@ -123,6 +214,8 @@ impl Default for Config {
             ("overlay.demo_panel", "Alt+Shift+P"),
             ("pricecheck.run", "Alt+D"),
             ("stash.toggle", "Alt+Shift+S"),
+            ("mechanics.scan", "Alt+Shift+R"),
+            ("build.toggle", "Alt+Shift+B"),
         ]
         .into_iter()
         .map(|(a, c)| (a.to_owned(), c.to_owned()))
@@ -146,6 +239,7 @@ impl Default for Config {
             hotkeys,
             overlay: OverlayConfig { panels },
             price_check: PriceCheckConfig::default(),
+            build: BuildConfig::default(),
         }
     }
 }
@@ -251,6 +345,9 @@ impl Config {
                 ),
             }
         }
+        if let Some(b) = table.get("build") {
+            parse_build(b, &mut cfg.build, &mut warn);
+        }
         (cfg, warn)
     }
 
@@ -277,6 +374,94 @@ pub fn valid_account(s: &str) -> bool {
         && !name.contains(char::is_whitespace)
         && tag.len() == 4
         && tag.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Sección `[build]` (spec 006): textos no vacíos; lo demás se ignora con aviso.
+fn parse_build(b: &toml::Value, out: &mut BuildConfig, warn: &mut Vec<String>) {
+    let Some(t) = b.as_table() else {
+        warn.push("`build` debe ser una tabla: se ignora".to_owned());
+        return;
+    };
+    let mut text = |k: &str| match t.get(k) {
+        None => None,
+        Some(toml::Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        Some(_) => {
+            warn.push(format!("`build.{k}` inválido: se ignora"));
+            None
+        }
+    };
+    out.pob2_dir = text("pob2_dir");
+    out.last_build = text("last_build");
+    out.guide = text("guide");
+    out.guide_source = text("guide_source");
+    out.character_build = text("character_build");
+    match t.get("guide_stage") {
+        None => {}
+        Some(toml::Value::Table(m)) => {
+            for (k, v) in m {
+                match v.as_integer().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) => {
+                        out.guide_stage.insert(k.clone(), n);
+                    }
+                    None => warn.push(format!("`build.guide_stage.{k}` inválido: se ignora")),
+                }
+            }
+        }
+        Some(_) => warn.push("`build.guide_stage` debe ser una tabla: se ignora".to_owned()),
+    }
+    match t.get("main_skill") {
+        None => {}
+        Some(toml::Value::Table(m)) => {
+            for (k, v) in m {
+                match v.as_str() {
+                    Some(s) => {
+                        out.main_skill.insert(k.clone(), s.to_owned());
+                    }
+                    None => warn.push(format!("`build.main_skill.{k}` inválido: se ignora")),
+                }
+            }
+        }
+        Some(_) => warn.push("`build.main_skill` debe ser una tabla: se ignora".to_owned()),
+    }
+    if let Some(toml::Value::Table(m)) = t.get("combat") {
+        for (k, v) in m {
+            let Some(opts) = v.as_table() else {
+                warn.push(format!("`build.combat.{k}` debe ser una tabla: se ignora"));
+                continue;
+            };
+            let vals: BTreeMap<String, f64> = opts
+                .iter()
+                .filter_map(|(o, x)| {
+                    #[allow(clippy::cast_precision_loss)] // contadores pequeños
+                    let n = x.as_float().or_else(|| x.as_integer().map(|i| i as f64))?;
+                    Some((o.clone(), n))
+                })
+                .collect();
+            out.combat.insert(k.clone(), vals);
+        }
+    }
+    if let Some(b) = t.get("budget") {
+        match parse_budget(b) {
+            Some(b) => out.budget = b,
+            None => warn.push("`build.budget` inválido: se usa sin límite".to_owned()),
+        }
+    }
+    if let Some(m) = t.get("budget_slot").and_then(toml::Value::as_table) {
+        for (slot, v) in m {
+            match parse_budget(v) {
+                Some(b) => {
+                    out.budget_slot.insert(slot.clone(), b);
+                }
+                None => warn.push(format!("`build.budget_slot.{slot}` inválido: se ignora")),
+            }
+        }
+    }
+    if let Some(v) = t.get("compare_in_price_check") {
+        match v.as_bool() {
+            Some(b) => out.compare_in_price_check = b,
+            None => warn.push("`build.compare_in_price_check` debe ser true/false".to_owned()),
+        }
+    }
 }
 
 fn parse_panel(v: &toml::Value) -> Option<PanelPos> {

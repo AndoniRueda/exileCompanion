@@ -14,6 +14,14 @@ pub const PRICE_CHECK_CLOSE: ActionId = ActionId("pricecheck.close");
 pub const STASH_TOGGLE: ActionId = ActionId("stash.toggle");
 /// Esc con la ventana del alijo abierta (atajo temporal, sin configuración).
 pub const STASH_CLOSE: ActionId = ActionId("stash.close");
+/// Precios de las recompensas de Ritual y Expedition (spec 005).
+pub const MECH_SCAN: ActionId = ActionId("mechanics.scan");
+/// Esc con las etiquetas de recompensas a la vista (atajo temporal, sin configuración).
+pub const MECH_CLOSE: ActionId = ActionId("mechanics.close");
+/// Build y mejoras sobre el juego (spec 006 FR-016).
+pub const BUILD_TOGGLE: ActionId = ActionId("build.toggle");
+/// Esc con el overlay de build abierto (atajo temporal, sin configuración).
+pub const BUILD_CLOSE: ActionId = ActionId("build.close");
 /// Solo desde el menú del icono junto al reloj; no admite atajo.
 pub const QUIT: ActionId = ActionId("app.quit");
 
@@ -44,9 +52,21 @@ pub fn registry() -> ActionRegistry {
         opens_panel: false,
     });
     r.register(ActionSpec {
+        id: MECH_SCAN,
+        label_es: "Precios de recompensas (Ritual, Expedition)",
+        default_chord: Some("Alt+Shift+R"),
+        opens_panel: false,
+    });
+    r.register(ActionSpec {
         id: STASH_TOGGLE,
         label_es: "Alijo sobre el juego",
         default_chord: Some("Alt+Shift+S"),
+        opens_panel: true,
+    });
+    r.register(ActionSpec {
+        id: BUILD_TOGGLE,
+        label_es: "Build y mejoras sobre el juego",
+        default_chord: Some("Alt+Shift+B"),
         opens_panel: true,
     });
     r

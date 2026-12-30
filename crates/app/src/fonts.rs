@@ -75,7 +75,7 @@ pub fn small_caps(job: &mut LayoutJob, text: &str, size: f32, color: Color32) {
         ..Default::default()
     };
     if FONTIN.load(Ordering::Relaxed) {
-        job.append(text, 0.0, fmt(size));
+        crate::game_tooltip::append_no_ligatures(job, text, &fmt(size));
         return;
     }
     let mut run = String::new();

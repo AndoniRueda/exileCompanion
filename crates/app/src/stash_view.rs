@@ -16,6 +16,11 @@ pub enum StashCommand {
     AppraiseLow,
     StopAppraise,
     SetAccount(String),
+    /// Abrir la ventana de login de GGG para obtener la sesión automáticamente.
+    StartSessionLogin,
+    /// Guardar (cifrada) la sesión de pathofexile.com para leer tus anuncios.
+    SetSession(String),
+    ClearSession,
     /// Quitar un objeto de la pestaña privada local.
     RemoveLocal(i64),
 }
@@ -66,6 +71,7 @@ pub fn ui(ui: &mut egui::Ui, st: &mut StashState, c: &mut StashCtx<'_>, out: &mu
         account_form(ui, st, out);
         return;
     };
+    session_form(ui, st, out);
     toolbar(ui, st, c, account, out);
     if let Some(at) = st.retry_at {
         let left = (at - c.epoch).max(0.0);
@@ -141,9 +147,71 @@ fn account_form(ui: &mut egui::Ui, st: &mut StashState, out: &mut Vec<StashComma
             ui.weak("formato: Nombre#1234");
         }
     });
-    ui.weak(
-        "La cuenta solo se envía al trade oficial, para buscar tus anuncios. No hace falta iniciar sesión.",
-    );
+    ui.weak("La cuenta solo se envía al trade oficial, para buscar tus anuncios.");
+}
+
+/// Sesión de pathofexile.com: GGG ya no deja buscar los anuncios de una cuenta sin iniciar sesión.
+fn session_form(ui: &mut egui::Ui, st: &mut StashState, out: &mut Vec<StashCommand>) {
+    if st.session.saved {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Sesión del trade guardada (cifrada)").color(GOLD))
+                .on_hover_text(
+                    "Cifrada con la protección de datos de Windows: solo tu usuario, en este equipo, puede \
+                     descifrarla. Solo se usa para leer tus anuncios; el price check sigue siendo anónimo.",
+                );
+            if ui.small_button("Borrar sesión").clicked() {
+                out.push(StashCommand::ClearSession);
+            }
+        });
+        return;
+    }
+    ui.group(|ui| {
+        ui.label(
+            RichText::new("GGG ya no deja leer los anuncios de una cuenta sin iniciar sesión.").strong(),
+        );
+        if st.login.busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Inicia sesión en la ventana de GGG que se ha abierto…");
+            });
+            return;
+        }
+        if ui
+            .button("Iniciar sesión en GGG (abre una ventana)")
+            .on_hover_text(
+                "Abre la página de login real de pathofexile.com en una ventana aparte. Inicias sesión tú \
+                 (la app no ve tu contraseña ni el 2FA) y, al entrar, guarda tu sesión cifrada. La ventana \
+                 se cierra sola.",
+            )
+            .clicked()
+        {
+            out.push(StashCommand::StartSessionLogin);
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("o pega el POESESSID a mano:").weak());
+        ui.label(
+            "es la cookie de sesión de pathofexile.com (en el navegador, con la sesión iniciada: F12 → \
+             Aplicación/Almacenamiento → Cookies → POESESSID).",
+        );
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut st.session.edit)
+                    .password(true)
+                    .hint_text("POESESSID")
+                    .desired_width(260.0),
+            );
+            let v = st.session.edit.trim();
+            let ok = v.len() >= 16 && v.chars().all(|c| c.is_ascii_hexdigit());
+            if ui.add_enabled(ok, egui::Button::new("Guardar cifrada")).clicked() {
+                out.push(StashCommand::SetSession(std::mem::take(&mut st.session.edit).trim().to_owned()));
+            }
+        });
+        ui.weak(
+            "Se guarda cifrada con la protección de datos de Windows (solo tu usuario, en este equipo, puede \
+             leerla) y solo se envía a pathofexile.com al leer tus anuncios. Da acceso a tu cuenta: no la \
+             compartas. Al cerrar sesión en la web deja de valer.",
+        );
+    });
 }
 
 fn toolbar(
@@ -287,15 +355,8 @@ fn grid(ui: &mut egui::Ui, st: &StashState, c: &mut StashCtx<'_>) {
             );
         }
     }
-    let mut taken = std::collections::HashSet::new();
-    let mut overlap = false;
     for &idx in &tab.items {
         let it = &st.items[idx];
-        for dx in 0..it.w {
-            for dy in 0..it.h {
-                overlap |= !taken.insert((it.x + dx, it.y + dy));
-            }
-        }
         #[allow(clippy::cast_precision_loss)]
         let r = egui::Rect::from_min_size(
             rect.min + egui::vec2(it.x as f32 * cell, it.y as f32 * cell),
@@ -339,8 +400,10 @@ fn grid(ui: &mut egui::Ui, st: &StashState, c: &mut StashCtx<'_>) {
         let resp = ui.interact(r, ui.scope_id().with(("stash-item", idx)), Sense::hover());
         resp.on_hover_ui(|ui| item_tooltip(ui, it, c));
     }
-    if overlap {
-        ui.weak("Distribución aproximada: en esta pestaña especial las posiciones del trade no coinciden con las del juego.");
+    if tab.special {
+        ui.weak(
+            "Pestaña especial (únicos, currency, mapas…): el trade no da su cuadrícula, así que los objetos se ordenan por tipo y no están en la posición del juego.",
+        );
     }
 }
 

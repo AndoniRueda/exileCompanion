@@ -1,1 +1,2 @@
 msrv = "1.101"
+doc-valid-idents = ["PoB2", "PoB", "PoE1", "PoE2", "LuaJIT", "..", "JSON"]

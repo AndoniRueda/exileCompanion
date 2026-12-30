@@ -114,7 +114,8 @@ pub struct Ids {
 impl<H: Http> Client<H> {
     /// Una búsqueda que solo devuelve ids (no lee). No envía nada si el límite lo impide.
     pub fn search_ids(&mut self, q: &AccountQuery, now: u64) -> Result<Ids, TradeError> {
-        let (id, total, ids) = self.search_raw(&q.search_url(), &q.to_json(), now)?;
+        // Tus anuncios: con tu sesión si la hay (sin ella el trade ya no deja buscar por cuenta).
+        let (id, total, ids) = self.search_inner(&q.search_url(), &q.to_json(), now, true)?;
         Ok(Ids {
             query_id: id,
             total,
@@ -237,6 +238,7 @@ pub fn listed_to_item(item: &Value) -> ec_items::Item {
         .or_else(|| item["typeLine"].as_str())
         .map_or_else(String::new, ec_items::strip_markup);
     ec_items::Item {
+        raw: String::new(),
         class,
         rarity,
         name,

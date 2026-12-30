@@ -55,8 +55,27 @@ pub struct Appraising {
     pub waiting_until: Option<f64>,
 }
 
+/// Sesión del trade para leer tus anuncios.
+#[derive(Debug, Default)]
+pub struct SessionState {
+    /// Hay una guardada (cifrada con DPAPI).
+    pub saved: bool,
+    /// Lo que se escribe en el campo (no se guarda en claro en ningún sitio).
+    pub edit: String,
+}
+
+/// Login de GGG en curso para obtener la sesión (ventana `WebView2` en un proceso hijo).
+#[derive(Default)]
+pub struct Login {
+    pub busy: bool,
+    pub child: Option<std::process::Child>,
+}
+
 #[derive(Default)]
 pub struct StashState {
+    pub login: Login,
+    /// Sesión del trade: sin ella el trade ya no deja leer tus anuncios.
+    pub session: SessionState,
     pub items: Vec<StashItem>,
     pub tabs: Vec<Tab>,
     /// Pestaña elegida (índice en `tabs`).
@@ -168,7 +187,7 @@ impl StashState {
             .map(|r| {
                 let w = u32::try_from(r.w).unwrap_or(1).clamp(1, 2);
                 let h = u32::try_from(r.h).unwrap_or(1).clamp(1, 4);
-                let (x, y) = free_spot(&mut taken, w, h);
+                let (x, y) = ec_stash::free_spot(&mut taken, ec_stash::GRID_NORMAL, w, h);
                 StashItem {
                     listing_id: format!("{LOCAL_PREFIX}{}", r.id),
                     tab: LOCAL_TAB.to_owned(),
@@ -190,6 +209,7 @@ impl StashState {
                         ex: r.value_ex,
                         source: Source::Appraisal,
                     }),
+                    packed: false,
                 }
             })
             .collect();
@@ -200,7 +220,7 @@ impl StashState {
 
     fn rebuild_tabs(&mut self) {
         let current = self.tabs.get(self.tab).map(|t| t.name.clone());
-        self.tabs = ec_stash::build_tabs(&self.items);
+        self.tabs = ec_stash::build_tabs(&mut self.items);
         self.tab = current
             .and_then(|n| self.tabs.iter().position(|t| t.name == n))
             .unwrap_or(0);
@@ -342,6 +362,7 @@ impl StashState {
                 asked_currency: i.asked.as_ref().map(|a| a.1.clone()),
                 value_ex: i.value.map(|v| v.ex),
                 source: i.value.map_or(Source::Asked, |v| v.source).as_str().to_owned(),
+                item_json: (!i.raw.is_null()).then(|| i.raw.to_string()),
             })
             .collect()
     }
@@ -401,52 +422,50 @@ impl StashState {
         self.items = recs
             .into_iter()
             .filter(|r| !r.listing_id.starts_with(LOCAL_PREFIX))
-            .map(|r| StashItem {
-                listing_id: r.listing_id,
-                tab: r.tab,
-                x: u32::try_from(r.x).unwrap_or(0),
-                y: u32::try_from(r.y).unwrap_or(0),
-                w: u32::try_from(r.w).unwrap_or(1).max(1),
-                h: u32::try_from(r.h).unwrap_or(1).max(1),
-                item: ec_trade::client::ListedItem {
-                    name: r.name,
-                    base: r.base,
-                    frame: r.rarity.parse().unwrap_or(0),
-                    icon: r.icon_url,
-                    ..Default::default()
-                },
-                raw: serde_json::Value::Null,
-                stack: r.stack.and_then(|s| u32::try_from(s).ok()),
-                asked: r.asked_amount.zip(r.asked_currency),
-                value: r.value_ex.map(|ex| Valued {
-                    ex,
-                    source: Source::parse(&r.source),
-                }),
+            .map(|r| {
+                // Con el objeto completo guardado, se ve con sus mods como en el juego (y se puede tasar).
+                let raw: serde_json::Value = r
+                    .item_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str(j).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                let mut item = if raw.is_null() {
+                    ec_trade::client::ListedItem::default()
+                } else {
+                    ec_trade::client::listed_item(&raw)
+                };
+                if item.name.is_empty() && item.base.is_empty() {
+                    item.name = r.name;
+                    item.base = r.base;
+                }
+                item.frame = r.rarity.parse().unwrap_or(item.frame);
+                if item.icon.is_none() {
+                    item.icon = r.icon_url;
+                }
+                StashItem {
+                    listing_id: r.listing_id,
+                    tab: r.tab,
+                    x: u32::try_from(r.x).unwrap_or(0),
+                    y: u32::try_from(r.y).unwrap_or(0),
+                    w: u32::try_from(r.w).unwrap_or(1).max(1),
+                    h: u32::try_from(r.h).unwrap_or(1).max(1),
+                    item,
+                    raw,
+                    stack: r.stack.and_then(|s| u32::try_from(s).ok()),
+                    asked: r.asked_amount.zip(r.asked_currency),
+                    value: r.value_ex.map(|ex| Valued {
+                        ex,
+                        source: Source::parse(&r.source),
+                    }),
+                    packed: false,
+                }
             })
             .collect();
         self.items.extend(self.local.iter().cloned());
-        self.tabs = ec_stash::build_tabs(&self.items);
+        self.tabs = ec_stash::build_tabs(&mut self.items);
         self.snapshot = Some(last);
         self.from_snapshot = true;
     }
-}
-
-/// Primera posición libre (de arriba abajo, de izquierda a derecha) en 12 columnas.
-fn free_spot(taken: &mut std::collections::HashSet<(u32, u32)>, w: u32, h: u32) -> (u32, u32) {
-    for y in 0..200 {
-        for x in 0..=(ec_stash::GRID_NORMAL - w) {
-            let fits = (0..w).all(|dx| (0..h).all(|dy| !taken.contains(&(x + dx, y + dy))));
-            if fits {
-                for dx in 0..w {
-                    for dy in 0..h {
-                        taken.insert((x + dx, y + dy));
-                    }
-                }
-                return (x, y);
-            }
-        }
-    }
-    (0, 0)
 }
 
 /// Nombre que se muestra: el propio (raros y únicos) o la base.

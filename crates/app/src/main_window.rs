@@ -18,16 +18,18 @@ pub enum Tab {
     Estado,
     Precios,
     Alijo,
+    Build,
     Atajos,
     Ajustes,
     AcercaDe,
 }
 
 impl Tab {
-    const ALL: [Tab; 6] = [
+    const ALL: [Tab; 7] = [
         Tab::Estado,
         Tab::Precios,
         Tab::Alijo,
+        Tab::Build,
         Tab::Atajos,
         Tab::Ajustes,
         Tab::AcercaDe,
@@ -38,6 +40,7 @@ impl Tab {
             Tab::Estado => "Estado",
             Tab::Precios => "Precios",
             Tab::Alijo => "Alijo",
+            Tab::Build => "Build",
             Tab::Atajos => "Atajos",
             Tab::Ajustes => "Ajustes",
             Tab::AcercaDe => "Acerca de",
@@ -61,6 +64,8 @@ pub enum UiCommand {
     SetCopyChord(CopyChord),
     /// Órdenes de la vista del alijo (spec 004).
     Stash(crate::stash_view::StashCommand),
+    /// Órdenes de la vista de la build (spec 006).
+    Build(crate::build_view::BuildCommand),
     RefreshNow,
     ArchiveLeague(String),
     DeleteLeague(String),
@@ -129,8 +134,10 @@ impl MainWindow {
         view: &View<'_>,
         (stash, stash_icons): (&mut crate::stash::StashState, &mut IconTextures),
         sargs: &crate::stash_window::Args<'_>,
+        (build, bctx): (&mut crate::build::BuildState, &crate::build_view::BuildCtx),
         commands: &mut Vec<UiCommand>,
     ) {
+        scale_main_style(ui, crate::prices_view::scale());
         let state = view.state;
         egui::Panel::top("header").show(ui, |ui| {
             ui.add_space(4.0);
@@ -197,11 +204,35 @@ impl MainWindow {
                 crate::stash_view::ui(ui, stash, &mut c, &mut out);
                 commands.extend(out.into_iter().map(UiCommand::Stash));
             }
+            Tab::Build => {
+                let mut out = Vec::new();
+                crate::build_view::ui(ui, build, bctx, &mut out);
+                commands.extend(out.into_iter().map(UiCommand::Build));
+            }
             Tab::Atajos => self.atajos(ui, view, commands),
             Tab::Ajustes => ajustes(ui, view, commands),
             Tab::AcercaDe => acerca_de(ui),
         });
     }
+}
+
+/// Textos y espaciados de la ventana principal a la escala de la resolución (720p/1080p = 1, 1440p ≈ 1,33).
+fn scale_main_style(ui: &mut egui::Ui, s: f32) {
+    if (s - 1.0).abs() < 0.01 {
+        return;
+    }
+    let style = ui.style_mut();
+    for font in style.text_styles.values_mut() {
+        font.size *= s;
+    }
+    let sp = &mut style.spacing;
+    sp.item_spacing *= s;
+    sp.button_padding *= s;
+    sp.interact_size *= s;
+    sp.icon_width *= s;
+    sp.icon_width_inner *= s;
+    sp.icon_spacing *= s;
+    sp.indent *= s;
 }
 
 impl MainWindow {

@@ -66,6 +66,42 @@ pub enum TradeRequest {
         rates: HashMap<String, f64>,
     },
     StopAppraise,
+    /// Detener el plan de compras (fase 4c): quita de la cola los slots que faltan.
+    StopPlan,
+    /// Relee la sesión del alijo del disco (cifrada): tras guardarla, borrarla o el login.
+    ReloadSession,
+    /// Propuesta de mejora de la build (spec 006): con `appraise`, **una** búsqueda para tasarla; sin él,
+    /// solo construye la URL del navegador (ninguna petición de búsqueda).
+    Proposal {
+        seq: u64,
+        league: String,
+        id: String,
+        spec: Box<ec_build::trade_spec::TradeSpec>,
+        appraise: bool,
+        rates: HashMap<String, f64>,
+    },
+    /// Fase 4c: **una** búsqueda y una lectura con los mods de la propuesta y el presupuesto, para
+    /// evaluar en la build los objetos que salen. `plan` = viene de la cola del plan de compras.
+    RealItems {
+        seq: u64,
+        league: String,
+        slot: String,
+        spec: Box<ec_build::trade_spec::TradeSpec>,
+        rates: HashMap<String, f64>,
+        plan: bool,
+    },
+}
+
+/// Resultado de una propuesta de mejora.
+#[derive(Debug, Clone)]
+pub struct ProposalTrade {
+    pub id: String,
+    /// URL de la búsqueda (para el navegador).
+    pub url: String,
+    /// Líneas sin stat en el trade.
+    pub skipped: Vec<String>,
+    /// `None` si solo se pidió la URL.
+    pub price: Option<Result<(Option<Estimate>, u32), TradeError>>,
 }
 
 #[derive(Debug)]
@@ -107,6 +143,20 @@ pub enum Reply {
     },
     /// Espera por el límite del trade (la cola sigue después).
     Waiting(u64, u64),
+    /// Propuesta de mejora (spec 006): URL y, si se pidió, su tasación.
+    Proposal(u64, Box<ProposalTrade>),
+    /// La propuesta no pudo construirse (sin datos del trade).
+    ProposalFailed(u64, String, TradeError),
+    /// Iconos por base de los anuncios recién leídos (spec 009): se guardan en la caché.
+    BaseIcons(Vec<(String, String)>),
+    /// Objetos reales para un slot (fase 4c): anuncios leídos o el error (incluida la espera).
+    RealItems {
+        seq: u64,
+        slot: String,
+        plan: bool,
+        result: Result<SearchResult, TradeError>,
+        skipped: Vec<String>,
+    },
 }
 
 pub struct Worker {
@@ -187,6 +237,14 @@ fn save_blocks(dir: &Path, b: (u64, u64)) {
 
 /// Trabajo en cola del hilo de trade.
 enum Job {
+    /// Un slot del plan de compras (fase 4c).
+    RealItems {
+        seq: u64,
+        league: String,
+        slot: String,
+        spec: Box<ec_build::trade_spec::TradeSpec>,
+        rates: std::sync::Arc<HashMap<String, f64>>,
+    },
     Fetch {
         seq: u64,
         query_id: String,
@@ -234,6 +292,7 @@ impl Trade<'_> {
         }
         let r = search(&mut self.client, q, rates, self.dir);
         if let Ok(res) = &r {
+            self.send_icons(res);
             self.cache.retain(|_, (at, _)| at.elapsed() < SEARCH_CACHE_TTL);
             if self.cache.len() >= SEARCH_CACHE_MAX
                 && let Some(oldest) = self
@@ -247,6 +306,107 @@ impl Trade<'_> {
             self.cache.insert(key, (Instant::now(), res.clone()));
         }
         r
+    }
+
+    /// Búsqueda con el JSON ya hecho, con la misma caché que [`Trade::search`].
+    fn search_body(
+        &mut self,
+        league: &str,
+        body: &str,
+        rates: &HashMap<String, f64>,
+    ) -> Result<SearchResult, TradeError> {
+        let key = format!("{league}|{body}");
+        if let Some((at, r)) = self.cache.get(&key)
+            && at.elapsed() < SEARCH_CACHE_TTL
+        {
+            tracing::info!("build: tasación reciente (sin petición)");
+            return Ok(r.clone());
+        }
+        tracing::info!("build: búsqueda en el trade para tasar una propuesta");
+        let before = self.client.blocks();
+        let r = self
+            .client
+            .search_body(league, body, now_secs(), &|c| rates.get(c).copied());
+        self.persist(before);
+        if let Ok(res) = &r {
+            self.send_icons(res);
+            self.cache.retain(|_, (at, _)| at.elapsed() < SEARCH_CACHE_TTL);
+            self.cache.insert(key, (Instant::now(), res.clone()));
+        }
+        r
+    }
+
+    /// Los iconos que ya traen los anuncios leídos (sin peticiones nuevas).
+    fn send_icons(&self, res: &SearchResult) {
+        let icons = ec_trade::base_icons(&res.listings.iter().map(|l| &l.item).collect::<Vec<_>>());
+        if !icons.is_empty() {
+            self.reply(Reply::BaseIcons(icons));
+        }
+    }
+
+    fn proposal(
+        &mut self,
+        seq: u64,
+        league: &str,
+        id: String,
+        spec: &ec_build::trade_spec::TradeSpec,
+        appraise: bool,
+        rates: &HashMap<String, f64>,
+    ) {
+        if let Err(e) = self.ensure_data() {
+            self.reply(Reply::ProposalFailed(seq, id, e));
+            return;
+        }
+        let Some(d) = &self.data else { return };
+        let q = ec_build::trade_spec::to_query(spec, &d.index, league);
+        tracing::debug!(consulta = %q.json, omitidas = ?q.skipped, "build: búsqueda de la propuesta");
+        let price = appraise.then(|| {
+            self.search_body(league, &q.json, rates).map(|res| {
+                let prices: Vec<Option<f64>> = res.listings.iter().map(|l| l.value_ex).collect();
+                (ec_trade::estimate(&prices), res.total)
+            })
+        });
+        self.reply(Reply::Proposal(
+            seq,
+            Box::new(ProposalTrade {
+                id,
+                url: q.url,
+                skipped: q.skipped,
+                price,
+            }),
+        ));
+    }
+
+    fn real_items(
+        &mut self,
+        seq: u64,
+        league: &str,
+        slot: String,
+        spec: &ec_build::trade_spec::TradeSpec,
+        rates: &HashMap<String, f64>,
+        plan: bool,
+    ) {
+        if let Err(e) = self.ensure_data() {
+            self.reply(Reply::RealItems {
+                seq,
+                slot,
+                plan,
+                result: Err(e),
+                skipped: Vec::new(),
+            });
+            return;
+        }
+        let Some(d) = &self.data else { return };
+        let q = ec_build::trade_spec::to_query(spec, &d.index, league);
+        tracing::debug!(consulta = %q.json, "build: búsqueda de objetos reales");
+        let result = self.search_body(league, &q.json, rates);
+        self.reply(Reply::RealItems {
+            seq,
+            slot,
+            plan,
+            result,
+            skipped: q.skipped,
+        });
     }
 
     fn ensure_data(&mut self) -> Result<(), TradeError> {
@@ -335,9 +495,43 @@ impl Trade<'_> {
     /// Un trabajo de la cola. `Err(espera)` si el límite obliga a esperar (no se ha enviado nada).
     fn run_job(&mut self, job: &Job) -> Result<(), u64> {
         match job {
+            Job::RealItems {
+                seq,
+                league,
+                slot,
+                spec,
+                rates,
+            } => {
+                if let Err(e) = self.ensure_data() {
+                    if let TradeError::Wait(w) = e {
+                        return Err(w);
+                    }
+                    self.reply(Reply::RealItems {
+                        seq: *seq,
+                        slot: slot.clone(),
+                        plan: true,
+                        result: Err(e),
+                        skipped: Vec::new(),
+                    });
+                    return Ok(());
+                }
+                let Some(d) = &self.data else { return Ok(()) };
+                let q = ec_build::trade_spec::to_query(spec, &d.index, league);
+                let result = self.search_body(league, &q.json, rates);
+                if let Err(TradeError::Wait(w)) = result {
+                    return Err(w);
+                }
+                self.reply(Reply::RealItems {
+                    seq: *seq,
+                    slot: slot.clone(),
+                    plan: true,
+                    result,
+                    skipped: q.skipped,
+                });
+            }
             Job::Fetch { seq, query_id, ids } => {
                 let before = self.client.blocks();
-                let r = self.client.fetch_raw(query_id, ids, now_secs());
+                let r = self.client.fetch_own(query_id, ids, now_secs());
                 self.persist(before);
                 match r {
                     Err(TradeError::Wait(w)) => return Err(w),
@@ -395,10 +589,17 @@ impl Trade<'_> {
     }
 }
 
+/// Sesión del trade guardada, cifrada con DPAPI (solo tu usuario de Windows en este equipo la abre).
+pub fn session_path(trade_dir: &Path) -> PathBuf {
+    trade_dir.join("session.dpapi")
+}
+
 // Bucle de mensajes y cola en un solo sitio: partirlo obligaría a pasar todo su estado de un lado a otro.
 #[allow(clippy::too_many_lines)]
 fn run_trade(rx: &Receiver<TradeRequest>, tx: &Sender<Reply>, trade_dir: &Path, waker: &dyn Fn()) {
     let mut client = Client::new(UreqHttp::new());
+    // La sesión (si la guardaste) solo se descifra aquí, en memoria; nunca se registra.
+    client.set_session(ec_win::secret::load(&session_path(trade_dir)));
     let (search_until, fetch_until) = load_blocks(trade_dir);
     client.restore_blocks(search_until, fetch_until);
     let mut t = Trade {
@@ -465,6 +666,40 @@ fn run_trade(rx: &Receiver<TradeRequest>, tx: &Sender<Reply>, trade_dir: &Path, 
                     }));
                 }
                 TradeRequest::StopAppraise => jobs.retain(|j| !matches!(j, Job::Appraise { .. })),
+                TradeRequest::StopPlan => jobs.retain(|j| !matches!(j, Job::RealItems { .. })),
+                TradeRequest::ReloadSession => {
+                    t.client.set_session(ec_win::secret::load(&session_path(t.dir)));
+                }
+                // Pulsación del usuario: se atiende ya, delante de la cola (una búsqueda como mucho).
+                TradeRequest::Proposal {
+                    seq,
+                    league,
+                    id,
+                    spec,
+                    appraise,
+                    rates,
+                } => t.proposal(seq, &league, id, &spec, appraise, &rates),
+                TradeRequest::RealItems {
+                    seq,
+                    league,
+                    slot,
+                    spec,
+                    rates,
+                    plan,
+                } => {
+                    if plan {
+                        // El plan de compras va a la cola: un slot por vuelta, con sus esperas.
+                        jobs.push_back(Job::RealItems {
+                            seq,
+                            league,
+                            slot,
+                            spec,
+                            rates: std::sync::Arc::new(rates),
+                        });
+                    } else {
+                        t.real_items(seq, &league, slot, &spec, &rates, false);
+                    }
+                }
             }
         }
         match latest {
@@ -487,7 +722,7 @@ fn run_trade(rx: &Receiver<TradeRequest>, tx: &Sender<Reply>, trade_dir: &Path, 
         let Some(job) = jobs.pop_front() else { continue };
         match t.run_job(&job) {
             Err(w) => {
-                let (Job::Appraise { seq, .. } | Job::Fetch { seq, .. }) = &job;
+                let (Job::Appraise { seq, .. } | Job::Fetch { seq, .. } | Job::RealItems { seq, .. }) = &job;
                 t.reply(Reply::Waiting(*seq, w));
                 wait_until = Some(Instant::now() + Duration::from_secs(w.max(1)));
                 jobs.push_front(job);
@@ -503,7 +738,7 @@ fn run_trade(rx: &Receiver<TradeRequest>, tx: &Sender<Reply>, trade_dir: &Path, 
                             .iter()
                             .filter_map(|j| match j {
                                 Job::Fetch { ids, .. } => Some(ids.len()),
-                                Job::Appraise { .. } => None,
+                                Job::Appraise { .. } | Job::RealItems { .. } => None,
                             })
                             .sum::<usize>();
                     t.reply(Reply::StashProgress {

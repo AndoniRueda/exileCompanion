@@ -24,7 +24,14 @@ pub struct IconTextures {
     service: Option<IconService>,
     map: HashMap<String, Entry>,
     last_sweep: f64,
+    opts: TextureOptions,
 }
+
+/// Lineal con mipmaps: los iconos reducidos no tiemblan ni pierden detalle (spec 009).
+pub const MIPMAPPED: TextureOptions = TextureOptions {
+    mipmap_mode: Some(egui::TextureFilter::Linear),
+    ..TextureOptions::LINEAR
+};
 
 impl IconTextures {
     pub fn new(service: Option<IconService>) -> Self {
@@ -32,6 +39,15 @@ impl IconTextures {
             service,
             map: HashMap::new(),
             last_sweep: 0.0,
+            opts: TextureOptions::LINEAR,
+        }
+    }
+
+    /// Como `new`, con mipmaps (iconos que se dibujan a varios tamaños).
+    pub fn mipmapped(service: Option<IconService>) -> Self {
+        Self {
+            opts: MIPMAPPED,
+            ..Self::new(service)
         }
     }
 
@@ -42,7 +58,7 @@ impl IconTextures {
             match ev {
                 IconEvent::Ready(img) => {
                     let color = ColorImage::from_rgba_premultiplied(img.image.size, &img.image.pixels);
-                    let tex = ctx.load_texture(img.url.clone(), color, TextureOptions::LINEAR);
+                    let tex = ctx.load_texture(img.url.clone(), color, self.opts);
                     self.map.insert(img.url, Entry::Ready { tex, last_used: now });
                 }
                 IconEvent::Failed { url, retry_allowed } => {

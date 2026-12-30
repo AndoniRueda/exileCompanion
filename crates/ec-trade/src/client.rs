@@ -27,6 +27,8 @@ pub struct Listing {
     pub quality: Option<i32>,
     /// Cuenta del vendedor, solo para mostrarla.
     pub account: Option<String>,
+    /// Mensaje de compra que da el trade (para copiarlo; nunca se envía al juego).
+    pub whisper: Option<String>,
     pub item: ListedItem,
 }
 
@@ -63,6 +65,22 @@ pub struct ListedItem {
     pub ilvl: Option<u32>,
     pub icon: Option<String>,
     pub sections: Vec<Vec<ListedLine>>,
+    /// Base sin afijos (`baseType`): «Sapphire Ring» aunque el mágico se llame «Hale Sapphire Ring».
+    pub base_type: String,
+}
+
+/// Iconos que traen los anuncios, por base: sirven para cualquier objeto no único de esa base (el arte
+/// depende solo de la base) y para las gemas. Los únicos tienen arte propio y no entran.
+#[must_use]
+pub fn base_icons(items: &[&ListedItem]) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = items
+        .iter()
+        .filter(|i| matches!(i.frame, 0..=2 | 4) && !i.base_type.is_empty())
+        .filter_map(|i| Some((i.base_type.clone(), i.icon.clone()?)))
+        .collect();
+    out.sort();
+    out.dedup_by(|a, b| a.0 == b.0);
+    out
 }
 
 fn prop_text(p: &Value) -> Option<String> {
@@ -191,6 +209,11 @@ pub fn listed_item(item: &Value) -> ListedItem {
         ilvl: item["ilvl"].as_u64().and_then(|n| u32::try_from(n).ok()),
         icon: item["icon"].as_str().map(str::to_owned),
         sections,
+        base_type: item["baseType"]
+            .as_str()
+            .or_else(|| item["typeLine"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
     }
 }
 
@@ -216,6 +239,9 @@ pub struct Client<H: Http> {
     http: H,
     search: Limiter,
     fetch: Limiter,
+    /// Sesión del usuario (`POESESSID`), solo para leer sus anuncios: sin ella el trade ya no deja buscar
+    /// por cuenta. El price check y las demás búsquedas siguen siendo anónimas.
+    session: Option<String>,
 }
 
 /// Lee los anuncios de la respuesta de lectura. `rate(moneda)` = Exalted por unidad.
@@ -238,6 +264,7 @@ pub fn parse_fetch(body: &str, rate: &dyn Fn(&str) -> Option<f64>) -> Result<Vec
                 ilvl: r["item"]["ilvl"].as_u64().and_then(|n| u32::try_from(n).ok()),
                 quality: quality(&r["item"]),
                 account: r["listing"]["account"]["name"].as_str().map(str::to_owned),
+                whisper: r["listing"]["whisper"].as_str().map(str::to_owned),
                 item: listed_item(&r["item"]),
             })
         })
@@ -250,7 +277,18 @@ impl<H: Http> Client<H> {
             http,
             search: Limiter::new(),
             fetch: Limiter::new(),
+            session: None,
         }
+    }
+
+    /// Sesión para leer tus anuncios (`None` = sin sesión).
+    pub fn set_session(&mut self, s: Option<String>) {
+        self.session = s;
+    }
+
+    #[must_use]
+    pub fn has_session(&self) -> bool {
+        self.session.is_some()
     }
 
     /// Restaura bloqueos guardados (para que reiniciar la app no los salte).
@@ -281,7 +319,7 @@ impl<H: Http> Client<H> {
             if r.status == 200 {
                 Ok(r.body)
             } else {
-                Err(TradeError::Http(r.status))
+                Err(crate::http_error(r.status, &r.body))
             }
         })
     }
@@ -300,18 +338,33 @@ impl<H: Http> Client<H> {
         body: &str,
         now: u64,
     ) -> Result<(String, u32, Vec<String>), TradeError> {
+        self.search_inner(url, body, now, false)
+    }
+
+    /// `own`: búsqueda de tus anuncios, con tu sesión si la hay.
+    pub(crate) fn search_inner(
+        &mut self,
+        url: &str,
+        body: &str,
+        now: u64,
+        own: bool,
+    ) -> Result<(String, u32, Vec<String>), TradeError> {
         if let Err(w) = self.search.check(now) {
             return Err(TradeError::Wait(w));
         }
         self.search.record(now);
-        let resp = self.http.post_json(url, body).map_err(|_| TradeError::Network)?;
+        let session = if own { self.session.as_deref() } else { None };
+        let resp = self
+            .http
+            .post_json_session(url, body, session)
+            .map_err(|_| TradeError::Network)?;
         if let Some(block) = self.search.update(&resp, now)
             && resp.status == 429
         {
             return Err(TradeError::Wait(block));
         }
         if resp.status != 200 {
-            return Err(TradeError::Http(resp.status));
+            return Err(crate::http_error(resp.status, &resp.body));
         }
         let v: Value = serde_json::from_str(&resp.body).map_err(|e| TradeError::Format(e.to_string()))?;
         let id = v["id"]
@@ -334,6 +387,15 @@ impl<H: Http> Client<H> {
 
     /// Una lectura de hasta `FETCH_COUNT` ids: el JSON tal cual. No envía nada si el límite lo impide.
     pub fn fetch_raw(&mut self, query_id: &str, ids: &[String], now: u64) -> Result<String, TradeError> {
+        self.fetch_inner(query_id, ids, now, false)
+    }
+
+    /// Lectura de tus anuncios (el alijo), con tu sesión si la hay.
+    pub fn fetch_own(&mut self, query_id: &str, ids: &[String], now: u64) -> Result<String, TradeError> {
+        self.fetch_inner(query_id, ids, now, true)
+    }
+
+    fn fetch_inner(&mut self, query_id: &str, ids: &[String], now: u64, own: bool) -> Result<String, TradeError> {
         if let Err(w) = self.fetch.check(now) {
             return Err(TradeError::Wait(w));
         }
@@ -344,14 +406,18 @@ impl<H: Http> Client<H> {
             ids.join(","),
             url_segment(query_id)
         );
-        let resp = self.http.get(&url).map_err(|_| TradeError::Network)?;
+        let session = if own { self.session.as_deref() } else { None };
+        let resp = self
+            .http
+            .get_session(&url, session)
+            .map_err(|_| TradeError::Network)?;
         if let Some(block) = self.fetch.update(&resp, now)
             && resp.status == 429
         {
             return Err(TradeError::Wait(block));
         }
         if resp.status != 200 {
-            return Err(TradeError::Http(resp.status));
+            return Err(crate::http_error(resp.status, &resp.body));
         }
         Ok(resp.body)
     }
@@ -363,12 +429,28 @@ impl<H: Http> Client<H> {
         now: u64,
         rate: &dyn Fn(&str) -> Option<f64>,
     ) -> Result<SearchResult, TradeError> {
+        self.search_body(&q.league, &q.to_json(), now, rate)
+    }
+
+    /// Como [`Client::search`], con el JSON de la búsqueda ya hecho (p. ej. las propuestas de mejora).
+    pub fn search_body(
+        &mut self,
+        league: &str,
+        body: &str,
+        now: u64,
+        rate: &dyn Fn(&str) -> Option<f64>,
+    ) -> Result<SearchResult, TradeError> {
         if let Some(w) = self.wait_needed(now) {
             return Err(TradeError::Wait(w));
         }
         let started = std::time::Instant::now();
-        let (id, total, ids) = self.search_raw(&q.search_url(), &q.to_json(), now)?;
-        let link = q.link(&id);
+        let url = format!("{SITE}/api/trade2/search/poe2/{}", url_segment(league));
+        let (id, total, ids) = self.search_raw(&url, body, now)?;
+        let link = format!(
+            "{SITE}/trade2/search/poe2/{}/{}",
+            url_segment(league),
+            url_segment(&id)
+        );
         if ids.is_empty() {
             return Ok(SearchResult {
                 id,
@@ -432,6 +514,51 @@ mod tests {
         }
     }
 
+    /// Apunta qué peticiones llevan sesión.
+    struct SessionSpy(Mutex<Vec<(String, bool)>>);
+
+    impl Http for SessionSpy {
+        fn get(&self, url: &str) -> Result<Response, NetError> {
+            self.get_session(url, None)
+        }
+        fn post_json(&self, url: &str, body: &str) -> Result<Response, NetError> {
+            self.post_json_session(url, body, None)
+        }
+        fn get_session(&self, url: &str, session: Option<&str>) -> Result<Response, NetError> {
+            self.0.lock().unwrap().push((format!("GET {url}"), session.is_some()));
+            Ok(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: FETCH.into(),
+            })
+        }
+        fn post_json_session(&self, url: &str, _b: &str, session: Option<&str>) -> Result<Response, NetError> {
+            self.0.lock().unwrap().push((format!("POST {url}"), session.is_some()));
+            Ok(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: r#"{"id":"Q1","result":["a"],"total":1}"#.into(),
+            })
+        }
+    }
+
+    #[test]
+    fn session_only_reads_your_own_listings() {
+        let mut c = Client::new(SessionSpy(Mutex::new(Vec::new())));
+        c.set_session(Some("abcdef0123456789".into()));
+        // Price check: anónimo aunque haya sesión.
+        c.search(&query(), 1_000, &|_| Some(1.0)).unwrap();
+        // Tu alijo: con sesión.
+        let ids = c
+            .search_ids(&crate::AccountQuery::new("Standard", "Example#0000"), 2_000)
+            .unwrap();
+        c.fetch_own(&ids.query_id, &ids.ids, 3_000).unwrap();
+        let calls = c.http.0.lock().unwrap().clone();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert!(!calls[0].1 && !calls[1].1, "el price check no lleva sesión: {calls:?}");
+        assert!(calls[2].1 && calls[3].1, "el alijo sí: {calls:?}");
+    }
+
     fn query() -> Query {
         let index = crate::data::StatIndex::from_json(
             r##"{"result":[{"id":"explicit","entries":[{"id":"explicit.x","text":"# to maximum Life","type":"explicit"}]}]}"##,
@@ -480,12 +607,23 @@ mod tests {
             calls[1]
                 .starts_with("GET https://www.pathofexile.com/api/trade2/fetch/a,b,c?query=Q1&realm=poe2")
         );
-        let dbg = format!("{:?}", r.listings);
+        // Solo el mensaje de compra (para copiarlo bajo pulsación, spec 008) lleva el personaje.
         assert!(
-            !dbg.contains("Char0") && !dbg.contains('@'),
-            "ni personaje ni mensaje de compra"
+            r.listings[0]
+                .whisper
+                .as_deref()
+                .is_some_and(|w| w.starts_with('@'))
         );
+        let dbg = format!("{:?}", r.listings.iter().map(|l| &l.item).collect::<Vec<_>>());
+        assert!(!dbg.contains("Char0"), "el objeto no lleva el personaje");
         assert_eq!(r.listings[0].account.as_deref(), Some("Seller#1000"));
+        let icons = base_icons(&r.listings.iter().map(|l| &l.item).collect::<Vec<_>>());
+        assert!(
+            icons
+                .iter()
+                .any(|(b, u)| b == "Sapphire Ring" && u.contains("poecdn")),
+            "{icons:?}"
+        );
         let item = &r.listings[0].item;
         assert_eq!(item.frame, 2);
         assert!(

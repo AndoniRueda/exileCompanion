@@ -3,8 +3,10 @@
 //! El único envío de teclas del proyecto es la combinación de copia del price check (`input::send_chord`).
 
 #[cfg(windows)]
+pub mod apps;
 pub mod autostart;
 #[cfg(windows)]
+pub mod capture;
 pub mod clipboard;
 #[cfg(windows)]
 pub mod display;
@@ -14,8 +16,11 @@ pub mod foreground;
 pub mod game_window;
 #[cfg(windows)]
 pub mod input;
+pub mod login;
 #[cfg(windows)]
 pub mod memory;
+pub mod ocr;
+pub mod secret;
 #[cfg(windows)]
 pub mod shell;
 #[cfg(windows)]

@@ -3,7 +3,7 @@
 //! Sin red ni UI: reconstruye las pestañas, valora cada objeto según su fuente, suma totales y compara
 //! snapshots. Solo trata anuncios de la cuenta del usuario.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ec_trade::client::ListedItem;
 use serde_json::Value;
@@ -79,6 +79,8 @@ pub struct StashItem {
     /// Precio pedido: (cantidad, moneda del trade).
     pub asked: Option<(f64, String)>,
     pub value: Option<Valued>,
+    /// Colocado por la app (pestaña especial): su posición no es la del juego.
+    pub packed: bool,
 }
 
 impl StashItem {
@@ -105,6 +107,7 @@ impl StashItem {
             asked: ec_trade::asked_price(r),
             raw: item.clone(),
             value: None,
+            packed: false,
         })
     }
 
@@ -125,25 +128,102 @@ pub struct Tab {
     pub name: String,
     pub grid: u32,
     pub items: Vec<usize>,
+    /// Pestaña especial (únicos, currency, mapas…): el trade no da su cuadrícula y los objetos se
+    /// colocan aquí ordenados por clase, no como en el juego.
+    pub special: bool,
+}
+
+/// Primera posición libre (de arriba abajo, de izquierda a derecha) en `cols` columnas.
+pub fn free_spot<S: std::hash::BuildHasher>(
+    taken: &mut HashSet<(u32, u32), S>,
+    cols: u32,
+    w: u32,
+    h: u32,
+) -> (u32, u32) {
+    let w = w.min(cols);
+    for y in 0..1000 {
+        for x in 0..=(cols - w) {
+            if (0..w).all(|dx| (0..h).all(|dy| !taken.contains(&(x + dx, y + dy)))) {
+                for dx in 0..w {
+                    for dy in 0..h {
+                        taken.insert((x + dx, y + dy));
+                    }
+                }
+                return (x, y);
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// ¿Las posiciones del trade no forman una cuadrícula real? (se solapan o se salen de 24×24).
+fn is_special(items: &[StashItem], idx: &[usize]) -> bool {
+    let mut taken = HashSet::new();
+    idx.iter().any(|&i| {
+        let it = &items[i];
+        if it.x + it.w > GRID_QUAD || it.y + it.h > GRID_QUAD {
+            return true;
+        }
+        let mut clash = false;
+        for dx in 0..it.w {
+            for dy in 0..it.h {
+                clash |= !taken.insert((it.x + dx, it.y + dy));
+            }
+        }
+        clash
+    })
+}
+
+/// Clase del objeto («Rings», «Body Armour»…) para ordenar las pestañas especiales.
+fn class_of(it: &StashItem) -> String {
+    it.raw["properties"][0]["name"]
+        .as_str()
+        .filter(|n| !n.contains('{'))
+        .unwrap_or(&it.item.base)
+        .to_owned()
 }
 
 /// Agrupa los objetos por pestaña, en orden de nombre; 24×24 si algo no cabe en 12×12 (research R2).
-#[must_use]
-pub fn build_tabs(items: &[StashItem]) -> Vec<Tab> {
-    let mut by: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+/// En las pestañas especiales recoloca los objetos (por clase y sin solaparse).
+pub fn build_tabs(items: &mut [StashItem]) -> Vec<Tab> {
+    let mut by: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, it) in items.iter().enumerate() {
-        by.entry(it.tab.as_str()).or_default().push(i);
+        by.entry(it.tab.clone()).or_default().push(i);
     }
     by.into_iter()
-        .map(|(name, idx)| {
-            let quad = idx.iter().any(|&i| {
-                let it = &items[i];
-                it.x + it.w > GRID_NORMAL || it.y + it.h > GRID_NORMAL
-            });
+        .map(|(name, mut idx)| {
+            let special = idx.iter().any(|&i| items[i].packed) || is_special(items, &idx);
+            if special {
+                idx.sort_by_cached_key(|&i| (class_of(&items[i]), items[i].x, items[i].item.name.clone()));
+                let area: u32 = idx.iter().map(|&i| items[i].w * items[i].h).sum();
+                let cols = if area <= GRID_NORMAL * GRID_NORMAL * 3 / 4 {
+                    GRID_NORMAL
+                } else {
+                    GRID_QUAD
+                };
+                let mut taken = HashSet::new();
+                for &i in &idx {
+                    let (x, y) = free_spot(&mut taken, cols, items[i].w, items[i].h);
+                    items[i].x = x;
+                    items[i].y = y;
+                    items[i].packed = true;
+                }
+            }
+            let side = idx
+                .iter()
+                .map(|&i| (items[i].x + items[i].w).max(items[i].y + items[i].h))
+                .max()
+                .unwrap_or(0);
+            let grid = if side <= GRID_NORMAL {
+                GRID_NORMAL
+            } else {
+                side.max(GRID_QUAD)
+            };
             Tab {
-                name: name.to_owned(),
-                grid: if quad { GRID_QUAD } else { GRID_NORMAL },
+                name,
+                grid,
                 items: idx,
+                special,
             }
         })
         .collect()
@@ -487,9 +567,9 @@ mod tests {
 
     #[test]
     fn tabs_positions_and_grid() {
-        let it = items();
+        let mut it = items();
         assert_eq!(it.len(), 5);
-        let tabs = build_tabs(&it);
+        let tabs = build_tabs(&mut it);
         assert_eq!(tabs.len(), 2);
         let quad = tabs.iter().find(|t| t.name == "Venta").unwrap();
         assert_eq!(quad.grid, GRID_QUAD, "un objeto en x=20");
@@ -593,5 +673,48 @@ mod tests {
     fn merchant_listings_are_not_stash() {
         let r = serde_json::json!({"id": "m", "listing": {"fee": 5000, "stash": {"name": "5", "x": 0, "y": 0}}, "item": {}});
         assert!(StashItem::from_listing(&r).is_none());
+    }
+
+    #[test]
+    fn special_tabs_are_repacked_without_overlaps() {
+        // Pestaña de únicos: el trade da y = 0 y x = casilla de su sección (se repite y pasa de 24).
+        let mk = |id: &str, x: u32, w: u32, h: u32, class: &str| StashItem {
+            listing_id: id.into(),
+            tab: "Unicos".into(),
+            x,
+            y: 0,
+            w,
+            h,
+            item: ListedItem::default(),
+            raw: serde_json::json!({"properties": [{"name": class}]}),
+            stack: None,
+            asked: None,
+            value: None,
+            packed: false,
+        };
+        let mut it = vec![
+            mk("a", 0, 2, 3, "Body Armour"),
+            mk("b", 0, 1, 1, "Ring"),
+            mk("c", 0, 2, 4, "Crossbow"),
+            mk("d", 64, 2, 2, "Helmet"),
+            mk("e", 1, 1, 4, "Spear"),
+        ];
+        let tabs = build_tabs(&mut it);
+        assert!(tabs[0].special);
+        let mut taken = HashSet::new();
+        for i in &it {
+            assert!(
+                i.x + i.w <= tabs[0].grid && i.y + i.h <= tabs[0].grid,
+                "dentro de la cuadrícula"
+            );
+            for dx in 0..i.w {
+                for dy in 0..i.h {
+                    assert!(taken.insert((i.x + dx, i.y + dy)), "sin solapes");
+                }
+            }
+        }
+        let mut normal = items();
+        let tabs = build_tabs(&mut normal);
+        assert!(tabs.iter().all(|t| !t.special), "pestañas normales intactas");
     }
 }

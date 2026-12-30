@@ -158,6 +158,44 @@ impl Inner {
     }
 }
 
+/// Resultado de `load_blocking`.
+#[derive(Debug)]
+pub enum Loaded {
+    /// Del disco (sin red).
+    Disk(Rgba),
+    /// Descargado ahora (y guardado en disco).
+    Fetched(Rgba),
+    /// URL no permitida, error de red o imagen no válida.
+    Failed,
+}
+
+/// Icono de forma síncrona, para hilos de trabajo (spec 005): del disco si está; si no, se descarga
+/// (solo de los hosts permitidos), se guarda y se decodifica hasta `max_side`. Quien llama espacia las
+/// descargas.
+pub fn load_blocking(dir: &std::path::Path, fetcher: &dyn Fetcher, url: &str, max_side: usize) -> Loaded {
+    let (Some(name), Some(ext)) = (file_name(url), url::ext_of(url)) else {
+        return Loaded::Failed;
+    };
+    if let Ok(Some(bytes)) = disk::read(dir, &name)
+        && let Ok(img) = decode::decode_max(&bytes, ext, max_side)
+    {
+        return Loaded::Disk(img);
+    }
+    if !is_allowed(url) {
+        return Loaded::Failed;
+    }
+    match fetcher.get(url, MAX_BYTES) {
+        Ok(bytes) => match decode::decode_max(&bytes, ext, max_side) {
+            Ok(img) => {
+                let _ = disk::write(dir, &name, &bytes);
+                Loaded::Fetched(img)
+            }
+            Err(_) => Loaded::Failed,
+        },
+        Err(_) => Loaded::Failed,
+    }
+}
+
 /// Servicio de iconos. Clonarlo comparte el mismo estado.
 #[derive(Clone)]
 pub struct IconService {

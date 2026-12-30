@@ -103,6 +103,93 @@ pub struct PriceCheckPanel {
     /// de fuentes que sube cada ventana nueva).
     main_win: Option<(Px, f32)>,
     preview_win: Option<(Px, f32)>,
+    /// Comparación con la build cargada (spec 008 US4); la pone la app en cada frame.
+    pub build_cmp: Option<BuildCmp>,
+}
+
+/// El objeto del price check frente a lo equipado.
+#[derive(Debug, Clone)]
+pub enum BuildCmp {
+    Waiting,
+    /// Veredicto por slot y el detalle de PoB2 (lo que se gana en verde y lo que se pierde en rojo).
+    Ready(Vec<CmpSlot>, Vec<ec_build::tooltip::TipLine>),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CmpSlot {
+    pub slot: String,
+    pub equipped: Option<String>,
+    pub score: f64,
+}
+
+/// El detalle de PoB2 con sus colores; las cabeceras («Equipping this item in…») en texto normal.
+fn pob_lines(ui: &mut egui::Ui, lines: &[ec_build::tooltip::TipLine], s: f32) {
+    use ec_build::tooltip::{TipLine, spans};
+    for l in lines {
+        let TipLine::Text { text, .. } = l else { continue };
+        for row in text.split('\n') {
+            let mut job = egui::text::LayoutJob::default();
+            for (c, t) in spans(row, [200, 200, 200]) {
+                let [r, g, b] = c;
+                job.append(
+                    &t,
+                    0.0,
+                    egui::TextFormat::simple(
+                        egui::FontId::proportional(12.5 * s),
+                        Color32::from_rgb(r, g, b),
+                    ),
+                );
+            }
+            if row.contains("will give you") {
+                ui.add_space(4.0 * s);
+            }
+            ui.label(job);
+        }
+    }
+}
+
+fn build_cmp(ui: &mut egui::Ui, cmp: &BuildCmp, s: f32) {
+    card(ui, s, |ui| {
+        ui.label(RichText::new("Con tu build").color(GOLD).strong());
+        match cmp {
+            BuildCmp::Waiting => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Calculando con PoB2…").color(MUTED));
+                });
+            }
+            BuildCmp::Error(e) => {
+                ui.label(RichText::new(e).color(MUTED));
+            }
+            BuildCmp::Ready(slots, lines) => {
+                for c in slots {
+                    let (verdict, col) = if c.score > 2.0 {
+                        ("mejora", UP)
+                    } else if c.score < -2.0 {
+                        ("peor", DOWN)
+                    } else {
+                        ("igual", TEXT)
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(crate::build_view::slot_es(&c.slot)).color(TEXT));
+                        if let Some(e) = &c.equipped {
+                            ui.label(
+                                RichText::new(format!("en vez de {}", e.split(',').next().unwrap_or(e)))
+                                    .color(MUTED),
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!("{verdict} ({:+.0})", c.score))
+                                .color(col)
+                                .strong(),
+                        );
+                    });
+                }
+                pob_lines(ui, lines, s);
+            }
+        }
+    });
 }
 
 /// Rectángulo en píxeles físicos.
@@ -133,6 +220,7 @@ impl PriceCheckPanel {
             edits: Vec::new(),
             preview: None,
             main_win: None,
+            build_cmp: None,
             preview_win: None,
         }
     }
@@ -176,6 +264,7 @@ impl PriceCheckPanel {
         currencies: &Currencies,
     ) -> Vec<PanelAction> {
         let mut actions = Vec::new();
+        let cmp = self.build_cmp.as_ref();
         let Some(view) = &mut self.view else {
             // Cerrado: las ventanas que ya existen siguen vivas pero ocultas.
             keep_hidden(
@@ -331,6 +420,9 @@ impl PriceCheckPanel {
                                         preview,
                                         history,
                                     };
+                                    if let Some(cmp) = cmp {
+                                        build_cmp(ui, cmp, s);
+                                    }
                                     trade(ui, item, st, &mut actions, c);
                                 }
                             });

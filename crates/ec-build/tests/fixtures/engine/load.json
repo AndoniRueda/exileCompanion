@@ -1,0 +1,33 @@
+{
+  "ok": true,
+  "stats": {
+    "Armour": 0,
+    "AverageDamage": 79.464721875,
+    "ChaosResist": 0,
+    "ChaosResistTotal": 0,
+    "ColdResist": -60,
+    "ColdResistTotal": -60,
+    "CombinedDPS": 95.35766625,
+    "Dex": 15,
+    "EnergyShield": 0,
+    "Evasion": 7,
+    "FireResist": -30,
+    "FireResistTotal": -30,
+    "FullDPS": 95.35766625,
+    "Int": 7,
+    "Life": 1060,
+    "LifeRegen": 0,
+    "LightningResist": -60,
+    "LightningResistTotal": -60,
+    "Mana": 364,
+    "ManaRegen": 14.6,
+    "MinionDPS": 0,
+    "MovementSpeedMod": 1,
+    "ReqDex": 137,
+    "Spirit": 0,
+    "Str": 7,
+    "TotalDPS": 95.35766625,
+    "TotalEHP": 778.82608332638,
+    "Ward": 0
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "class": "Ranger",
+  "item_sets": [
+    {
+      "active": true,
+      "id": 1,
+      "title": "Default"
+    }
+  ],
+  "level": 80,
+  "main_skill": "Lightning Arrow",
+  "ok": true,
+  "skill_sets": [
+    {
+      "active": true,
+      "id": 1,
+      "title": "Habilidades 1"
+    }
+  ],
+  "tree_specs": [
+    {
+      "active": true,
+      "id": 1,
+      "title": "Árbol 1"
+    }
+  ]
+}

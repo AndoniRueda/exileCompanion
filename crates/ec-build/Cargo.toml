@@ -1,0 +1,29 @@
+[package]
+name = "ec-build"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ec-items.workspace = true
+ec-trade.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64 = "0.23"
+miniz_oxide = "0.9"
+tracing.workspace = true
+directories.workspace = true
+ruzstd.workspace = true
+texture2ddecoder.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_System_LibraryLoader",
+  "Win32_Storage_FileSystem",
+] }
+
+[lints]
+workspace = true

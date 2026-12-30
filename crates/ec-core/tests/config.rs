@@ -109,3 +109,70 @@ fn account_is_validated() {
     assert_eq!(w.len(), 1);
     assert_eq!(Config::default().hotkeys["stash.toggle"], "Alt+Shift+S");
 }
+
+#[test]
+fn build_section_round_trips() {
+    use ec_core::config::Config;
+    let (c, w) = Config::parse(concat!(
+        "[build]
+pob2_dir = 'C:/PoB2'
+last_build = \"code\"
+guide = 3
+",
+        "guide_source = \"code\"
+[build.guide_stage]
+\"Act 1|Act 2\" = 4
+[build.main_skill]
+MiBuild = \"Cyclone\"
+[build.combat.MiBuild]
+conditionMoving = 1
+multiplierRage = 44.0
+"
+    ));
+    assert_eq!(c.build.main_skill.get("MiBuild").map(String::as_str), Some("Cyclone"));
+    assert_eq!(c.build.combat["MiBuild"].get("conditionMoving"), Some(&1.0));
+    assert_eq!(c.build.combat["MiBuild"].get("multiplierRage"), Some(&44.0));
+    assert_eq!(c.build.pob2_dir.as_deref(), Some("C:/PoB2"));
+    assert_eq!(c.build.last_build.as_deref(), Some("code"));
+    assert_eq!(c.build.guide, None);
+    assert_eq!(c.build.guide_source.as_deref(), Some("code"));
+    assert_eq!(c.build.guide_stage.get("Act 1|Act 2"), Some(&4));
+    assert_eq!(w.len(), 1);
+    assert_eq!(
+        c.hotkeys.get("build.toggle").map(String::as_str),
+        Some("Alt+Shift+B")
+    );
+    let text = toml::to_string_pretty(&c).unwrap();
+    let (back, w2) = Config::parse(&text);
+    assert!(w2.is_empty(), "{w2:?}");
+    assert_eq!(back.build, c.build);
+}
+
+#[test]
+fn budget_round_trips() {
+    use ec_core::config::Config;
+    let (c, w) = Config::parse(
+        "[build]
+compare_in_price_check = false
+[build.budget]
+amount = 2.5
+currency = \"divine\"
+[build.budget_slot.\"Weapon 1\"]
+amount = 40
+currency = \"exalted\"
+[build.budget_slot.Ring]
+amount = 1
+currency = \"mirror\"
+",
+    );
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!((c.build.budget.amount - 2.5).abs() < 1e-9);
+    assert_eq!(c.build.budget.currency, "divine");
+    assert_eq!(c.build.budget_slot["Weapon 1"].currency, "exalted");
+    assert!(!c.build.compare_in_price_check);
+    let (d, _) = Config::parse("");
+    assert!(d.build.compare_in_price_check, "activado por defecto");
+    let (back, w2) = Config::parse(&toml::to_string_pretty(&c).unwrap());
+    assert!(w2.is_empty(), "{w2:?}");
+    assert_eq!(back.build, c.build);
+}

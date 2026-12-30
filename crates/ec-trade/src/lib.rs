@@ -13,7 +13,7 @@ pub mod limiter;
 pub mod query;
 
 pub use account::{AccountQuery, Ids, Sale, asked_price, is_merchant, listed_to_item};
-pub use client::{Client, Listing, SearchResult, listed_item};
+pub use client::{Client, Listing, SearchResult, base_icons, listed_item};
 pub use data::{StatIndex, TradeData};
 pub use estimate::{Estimate, Reliability, estimate};
 pub use http::{Http, NetError, Response, UreqHttp};
@@ -28,7 +28,31 @@ pub enum TradeError {
     Wait(u64),
     Network,
     Http(u16),
+    /// El trade rechazó la búsqueda y dijo por qué (HTTP 400 con `error.message`).
+    Rejected(String),
     Format(String),
+}
+
+/// Mensaje en español para los rechazos conocidos del trade; el original si no se conoce.
+fn rejected_es(msg: &str) -> String {
+    if msg.contains("too complex") {
+        "el trade rechaza la búsqueda por compleja: sin iniciar sesión ya no deja buscar los anuncios de          una cuenta"
+            .to_owned()
+    } else {
+        format!("el trade rechazó la búsqueda: {msg}")
+    }
+}
+
+/// Error de una respuesta que no es 200: con el motivo del trade si lo trae.
+#[must_use]
+pub fn http_error(status: u16, body: &str) -> TradeError {
+    let msg = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(|m| m.replace('\n', " ")));
+    match msg {
+        Some(m) if status == 400 => TradeError::Rejected(m),
+        _ => TradeError::Http(status),
+    }
 }
 
 impl std::fmt::Display for TradeError {
@@ -37,6 +61,7 @@ impl std::fmt::Display for TradeError {
             Self::Wait(s) => write!(f, "límite de peticiones: espera {s} s"),
             Self::Network => f.write_str("sin conexión con el trade"),
             Self::Http(c) => write!(f, "el trade respondió HTTP {c}"),
+            Self::Rejected(m) => f.write_str(&rejected_es(m)),
             Self::Format(e) => write!(f, "respuesta inesperada del trade ({e})"),
         }
     }
@@ -55,4 +80,19 @@ pub fn url_segment(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn rejected_queries_say_why() {
+        let body = r#"{"error":{"code":2,"message":"Query is too complex. Please reduce the amount of filters used.\nLogging in will increase this limit."}}"#;
+        let e = http_error(400, body);
+        assert!(matches!(e, TradeError::Rejected(_)));
+        assert!(e.to_string().contains("iniciar sesión"));
+        assert_eq!(http_error(500, body), TradeError::Http(500));
+        assert_eq!(http_error(400, "basura"), TradeError::Http(400));
+    }
 }

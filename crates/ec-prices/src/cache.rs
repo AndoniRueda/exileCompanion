@@ -101,6 +101,7 @@ CREATE TABLE IF NOT EXISTS stash_item (
     asked_currency TEXT,
     value_ex REAL,
     source TEXT NOT NULL,
+    item_json TEXT,
     PRIMARY KEY (snapshot_id, listing_id)
 );
 CREATE TABLE IF NOT EXISTS appraisal (
@@ -125,6 +126,11 @@ CREATE TABLE IF NOT EXISTS stash_local (
     icon_url TEXT,
     value_ex REAL NOT NULL,
     at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS base_icon (
+    base TEXT PRIMARY KEY,
+    icon_url TEXT NOT NULL,
+    seen_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS source_state (
     source TEXT PRIMARY KEY,
@@ -221,6 +227,9 @@ pub struct StashItemRec {
     pub value_ex: Option<f64>,
     /// `exchange` | `unique` | `appraisal` | `asked`.
     pub source: String,
+    /// JSON del objeto tal como llega del trade (mods, propiedades…), para enseñarlo como en el juego al
+    /// volver a abrir la app. Solo se guarda en el snapshot más reciente.
+    pub item_json: Option<String>,
 }
 
 /// Tasación de un objeto del alijo (se reutiliza 24 h, spec 004 FR-005).
@@ -280,7 +289,8 @@ fn is_corruption(e: &rusqlite::Error) -> bool {
 }
 
 /// Versión del esquema (`PRAGMA user_version`). 1: columna `price.sparkline` (spec 002).
-const SCHEMA_VERSION: i64 = 1;
+/// 2: columna `stash_item.item_json`.
+const SCHEMA_VERSION: i64 = 2;
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -295,6 +305,17 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !has_sparkline {
         // La UI y el hilo de refresco abren la caché a la vez: si el otro ya añadió la columna, no es un error.
         match conn.execute_batch("ALTER TABLE price ADD COLUMN sparkline TEXT") {
+            Err(e) if e.to_string().contains("duplicate column") => {}
+            r => r?,
+        }
+    }
+    let has_item_json: bool = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('stash_item') WHERE name = 'item_json'",
+        [],
+        |r| r.get::<_, i64>(0).map(|n| n > 0),
+    )?;
+    if !has_item_json {
+        match conn.execute_batch("ALTER TABLE stash_item ADD COLUMN item_json TEXT") {
             Err(e) if e.to_string().contains("duplicate column") => {}
             r => r?,
         }
@@ -599,6 +620,41 @@ impl Cache {
             .optional()
     }
 
+    /// Iconos por base (raros, mágicos, normales) y por gema, tal como llegan en los anuncios del trade
+    /// que la app ya lee (spec 009 US3): sin peticiones propias.
+    pub fn save_base_icons(&self, icons: &[(String, String)], at: Timestamp) -> rusqlite::Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut n = 0;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT INTO base_icon (base, icon_url, seen_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(base) DO UPDATE SET icon_url = excluded.icon_url, seen_at = excluded.seen_at",
+            )?;
+            for (base, icon) in icons {
+                n += st.execute(params![base, icon, at.0])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Todos los iconos por base guardados: base → URL.
+    pub fn base_icons(&self) -> rusqlite::Result<std::collections::HashMap<String, String>> {
+        let mut st = self.conn.prepare_cached("SELECT base, icon_url FROM base_icon")?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    /// Únicos de la liga con icono: `(nombre, base, Exalted, icono)`.
+    pub fn uniques_with_icons(&self, league: &str) -> rusqlite::Result<Vec<(String, String, f64, String)>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT name, base, value_ex, icon_url FROM unique_price WHERE league = ?1 AND icon_url IS NOT NULL",
+        )?;
+        st.query_map(params![league], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect()
+    }
+
     /// Último refresco de los únicos de la liga.
     pub fn uniques_fetched_at(&self, league: &str) -> rusqlite::Result<Option<Timestamp>> {
         let v: Option<i64> = self.conn.query_row(
@@ -618,6 +674,11 @@ impl Cache {
         )?;
         let id = tx.last_insert_rowid();
         Self::insert_items(&tx, id, items)?;
+        // El objeto completo solo hace falta en el último snapshot: el resto, sin él (la caché no crece).
+        tx.execute(
+            "UPDATE stash_item SET item_json = NULL WHERE snapshot_id <> ?1 AND item_json IS NOT NULL",
+            params![id],
+        )?;
         let old = s.at.0 - SNAPSHOT_DAYS * 86_400;
         tx.execute(
             "DELETE FROM stash_item WHERE snapshot_id IN (SELECT id FROM stash_snapshot WHERE at < ?1)",
@@ -631,7 +692,8 @@ impl Cache {
     fn insert_items(tx: &rusqlite::Transaction<'_>, id: i64, items: &[StashItemRec]) -> rusqlite::Result<()> {
         let mut st = tx.prepare_cached(
             "INSERT OR REPLACE INTO stash_item (snapshot_id, listing_id, tab, x, y, w, h, name, base, rarity, stack, icon_url,
-                 asked_amount, asked_currency, value_ex, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 asked_amount, asked_currency, value_ex, source, item_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )?;
         for i in items {
             st.execute(params![
@@ -650,7 +712,8 @@ impl Cache {
                 i.asked_amount,
                 i.asked_currency,
                 i.value_ex,
-                i.source
+                i.source,
+                i.item_json
             ])?;
         }
         Ok(())
@@ -692,7 +755,8 @@ impl Cache {
 
     pub fn snapshot_items(&self, id: i64) -> rusqlite::Result<Vec<StashItemRec>> {
         let mut st = self.conn.prepare_cached(
-            "SELECT listing_id, tab, x, y, w, h, name, base, rarity, stack, icon_url, asked_amount, asked_currency, value_ex, source
+            "SELECT listing_id, tab, x, y, w, h, name, base, rarity, stack, icon_url, asked_amount, asked_currency, value_ex, source,
+                 item_json
              FROM stash_item WHERE snapshot_id = ?1",
         )?;
         st.query_map(params![id], |r| {
@@ -712,6 +776,7 @@ impl Cache {
                 asked_currency: r.get(12)?,
                 value_ex: r.get(13)?,
                 source: r.get(14)?,
+                item_json: r.get(15)?,
             })
         })?
         .collect()

@@ -1,0 +1,41 @@
+{
+  "groups": [
+    {
+      "enabled": true,
+      "from_item": false,
+      "gems": [
+        {
+          "enabled": true,
+          "level": 18,
+          "max_level": 20,
+          "name": "Lightning Arrow",
+          "quality": 0,
+          "support": false
+        }
+      ],
+      "index": 1,
+      "label": "Lightning Arrow",
+      "main": true,
+      "slot": ""
+    },
+    {
+      "enabled": true,
+      "from_item": true,
+      "gems": [
+        {
+          "enabled": true,
+          "level": 18,
+          "max_level": 20,
+          "name": "Bow Shot",
+          "quality": 0,
+          "support": false
+        }
+      ],
+      "index": 2,
+      "label": "Bow Shot",
+      "main": false,
+      "slot": "Weapon 1"
+    }
+  ],
+  "ok": true
+}

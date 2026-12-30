@@ -26,6 +26,19 @@ pub struct NetError;
 pub trait Http: Send + Sync {
     fn get(&self, url: &str) -> Result<Response, NetError>;
     fn post_json(&self, url: &str, body: &str) -> Result<Response, NetError>;
+    /// Con la sesión del usuario (`POESESSID`): solo para leer sus propios anuncios (el alijo).
+    fn get_session(&self, url: &str, _session: Option<&str>) -> Result<Response, NetError> {
+        self.get(url)
+    }
+    fn post_json_session(&self, url: &str, body: &str, _session: Option<&str>) -> Result<Response, NetError> {
+        self.post_json(url, body)
+    }
+}
+
+/// Cabecera `Cookie` con la sesión; `None` si no es un valor válido (solo hexadecimal).
+fn session_cookie(session: Option<&str>) -> Option<String> {
+    let s = session?.trim();
+    (!s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())).then(|| format!("POESESSID={s}"))
 }
 
 /// `ureq` con TLS del sistema y User-Agent genérico. Solo admite URLs del trade oficial.
@@ -101,5 +114,36 @@ impl Http for UreqHttp {
                 .header("Content-Type", "application/json")
                 .send(body),
         )
+    }
+
+    fn get_session(&self, url: &str, session: Option<&str>) -> Result<Response, NetError> {
+        Self::check(url)?;
+        let mut req = self.agent.get(url);
+        if let Some(c) = session_cookie(session) {
+            req = req.header("Cookie", &c);
+        }
+        Self::finish(req.call())
+    }
+
+    fn post_json_session(&self, url: &str, body: &str, session: Option<&str>) -> Result<Response, NetError> {
+        Self::check(url)?;
+        let mut req = self.agent.post(url).header("Content-Type", "application/json");
+        if let Some(c) = session_cookie(session) {
+            req = req.header("Cookie", &c);
+        }
+        Self::finish(req.send(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_cookie;
+
+    #[test]
+    fn only_hex_sessions_become_a_cookie() {
+        assert_eq!(session_cookie(Some(" ab12CD ")).as_deref(), Some("POESESSID=ab12CD"));
+        assert_eq!(session_cookie(Some("ab;cd")), None);
+        assert_eq!(session_cookie(Some("")), None);
+        assert_eq!(session_cookie(None), None);
     }
 }

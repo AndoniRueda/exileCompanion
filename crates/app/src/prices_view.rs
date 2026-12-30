@@ -80,6 +80,9 @@ pub struct ViewerItem {
     pub category: Category,
     /// Nombre en minúsculas y sin diacríticos (research R7).
     pub folded: String,
+    /// Barras de tier sobre el icono, como en el juego (2 = Greater, 3 = Perfect); solo cuando la
+    /// variante comparte icono con otra de su familia.
+    pub marks: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +142,7 @@ pub fn build_items(prices: Vec<CachedPrice>) -> Vec<ViewerItem> {
                 price: p,
                 category,
                 folded,
+                marks: 0,
             })
         })
         .collect();
@@ -175,7 +179,33 @@ pub fn build_items(prices: Vec<CachedPrice>) -> Vec<ViewerItem> {
             .then_with(|| ta.cmp(tb))
             .then_with(|| items[a].price.name.cmp(&items[b].price.name))
     });
-    let mut slots: Vec<Option<ViewerItem>> = items.into_iter().map(Some).collect();
+    // Variantes con el mismo icono que otra de su familia: llevan las barras del juego (|| / |||).
+    let mut shared: HashMap<(Category, &str, &str), usize> = HashMap::new();
+    for (it, (base, _)) in items.iter().zip(&keys) {
+        if let Some(icon) = it.price.icon_url.as_deref() {
+            *shared.entry((it.category, base, icon)).or_default() += 1;
+        }
+    }
+    let marks: Vec<u8> = items
+        .iter()
+        .zip(&keys)
+        .map(|(it, (base, tier))| {
+            let same = it
+                .price
+                .icon_url
+                .as_deref()
+                .is_some_and(|icon| shared[&(it.category, *base, icon)] > 1);
+            if same && *tier >= 2 { *tier } else { 0 }
+        })
+        .collect();
+    let mut slots: Vec<Option<ViewerItem>> = items
+        .into_iter()
+        .zip(marks)
+        .map(|(mut it, m)| {
+            it.marks = m;
+            Some(it)
+        })
+        .collect();
     idx.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
@@ -296,14 +326,31 @@ pub fn layout(items: &[ViewerItem], tab: Tab, query: &str, cols: usize) -> Vec<S
         .collect()
 }
 
-pub const TILE_W: f32 = 260.0;
-pub const TILE_H: f32 = 44.0;
-pub const GAP: f32 = 6.0;
+pub const TILE_W: f32 = 300.0;
+pub const TILE_H: f32 = 60.0;
+pub const GAP: f32 = 8.0;
+
+/// Escala de la ventana principal según la resolución (la pone la app en cada frame).
+static SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000); // 1.0
+
+pub fn set_scale(s: f32) {
+    SCALE_BITS.store(s.clamp(0.5, 3.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[must_use]
+pub fn scale() -> f32 {
+    f32::from_bits(SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Medida escalada.
+fn sc(v: f32) -> f32 {
+    v * scale()
+}
 
 /// Columnas según el ancho: 4 si caben; si no, 2 (las familias de 4 quedan 2+2); si no, 1.
 #[must_use]
 pub fn columns_for(width: f32) -> usize {
-    let fits = |n: f32| n * TILE_W + (n - 1.0) * GAP <= width;
+    let fits = |n: f32| n * sc(TILE_W) + (n - 1.0) * sc(GAP) <= width;
     if fits(4.0) {
         4
     } else if fits(2.0) {
@@ -386,14 +433,25 @@ pub fn fmt_compact(v: f64) -> String {
 
 /// Precio corto de la ficha en la moneda de referencia.
 pub fn format_tile_value(p: &CachedPrice, currency: RefCurrency) -> String {
-    match currency {
+    use std::fmt::Write as _;
+    let mut out = match currency {
         RefCurrency::Exalted => format!("{} ex", fmt_compact(p.value_exalted())),
         RefCurrency::Divine => format!("{} div", fmt_compact(p.value_divine)),
         RefCurrency::Chaos => p.value_chaos().map_or_else(
             || format!("{} ex", fmt_compact(p.value_exalted())),
             |c| format!("{} c", fmt_compact(c)),
         ),
+    };
+    // Además, en Chaos si vale al menos 1 Chaos y en Divine si vale al menos 1 Divine.
+    if currency != RefCurrency::Chaos
+        && let Some(c) = p.value_chaos().filter(|c| *c >= 0.995)
+    {
+        let _ = write!(out, " · {} c", fmt_compact(c));
     }
+    if currency != RefCurrency::Divine && p.value_divine >= 0.995 {
+        let _ = write!(out, " · {} div", fmt_compact(p.value_divine));
+    }
+    out
 }
 
 pub fn format_value(p: &CachedPrice, currency: RefCurrency) -> String {
@@ -422,13 +480,13 @@ const MUTED: Color32 = Color32::from_rgb(150, 140, 122);
 const STALE: Color32 = Color32::from_rgb(230, 180, 60);
 const UP: Color32 = Color32::from_rgb(120, 200, 120);
 const DOWN: Color32 = Color32::from_rgb(220, 110, 110);
-const DETAIL_H: f32 = 124.0;
+const DETAIL_H: f32 = 140.0;
 const SEARCH_ID: &str = "prices_search";
 // Solo tres tamaños de letra (los dos últimos son los de egui por defecto): cada tamaño rasteriza sus
 // propios glifos en el atlas de fuentes y ocupa memoria.
-const SMALL: f32 = 11.0;
-const BODY: f32 = 12.5;
-const HEAD: f32 = 18.0;
+const SMALL: f32 = 12.5;
+const BODY: f32 = 14.5;
+const HEAD: f32 = 20.0;
 
 #[derive(Default)]
 pub struct PricesView {
@@ -546,7 +604,7 @@ impl PricesView {
 
         let height = ui.available_height();
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(vec2(170.0, height), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(vec2(sc(170.0), height), Layout::top_down(Align::Min), |ui| {
                 self.categories(ui);
             });
             let size = vec2(ui.available_width(), height);
@@ -662,7 +720,7 @@ impl PricesView {
         let cols = columns_for(width);
         self.cols = cols;
         #[allow(clippy::cast_precision_loss)]
-        let tile_w = ((width - GAP * (cols as f32 - 1.0)) / cols as f32).max(80.0);
+        let tile_w = ((width - sc(GAP) * (cols as f32 - 1.0)) / cols as f32).max(80.0);
         let sections = self.sections().to_vec();
 
         if sections.is_empty() {
@@ -688,7 +746,7 @@ impl PricesView {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(label(sec.category).to_uppercase())
-                    .size(BODY)
+                    .size(sc(BODY))
                     .strong()
                     .extra_letter_spacing(1.5)
                     .color(GOLD),
@@ -697,7 +755,7 @@ impl PricesView {
             let detail_after = open_idx.and_then(|o| detail_row(sec, o));
             for (row, chunk) in sec.rows.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = GAP;
+                    ui.spacing_mut().item_spacing.x = sc(GAP);
                     for &i in chunk {
                         let out = self.tile(
                             ui,
@@ -714,12 +772,12 @@ impl PricesView {
                         }
                     }
                 });
-                ui.add_space(GAP);
+                ui.add_space(sc(GAP));
                 if detail_after == Some(row)
                     && let Some(o) = open_idx
                 {
                     self.detail(ui, view, o, icons, now, t);
-                    ui.add_space(GAP);
+                    ui.add_space(sc(GAP));
                 }
             }
             if sec.total > sec.items.len() {
@@ -761,7 +819,7 @@ impl PricesView {
         icons: &mut IconTextures,
         t: f64,
     ) -> TileOut {
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, TILE_H), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, sc(TILE_H)), Sense::click());
         if selected && std::mem::take(&mut self.scroll_to_selected) {
             resp.scroll_to_me(None);
         }
@@ -779,22 +837,27 @@ impl PricesView {
             (1.0, BORDER)
         };
         p.rect_stroke(rect, 3.0, Stroke::new(stroke_w, stroke_c), StrokeKind::Inside);
-        let icon_rect = Rect::from_min_size(rect.min + vec2(6.0, 6.0), Vec2::splat(32.0));
+        let icon_rect = Rect::from_min_size(
+            rect.min + vec2(sc(8.0), sc(8.0)),
+            Vec2::splat(sc(TILE_H) - sc(16.0)),
+        );
         draw_icon(p, icons.get(item.price.icon_url.as_deref(), t), icon_rect);
+        draw_marks(p, icon_rect, item.marks);
         // Nombre arriba (entero si cabe) y precio debajo.
-        let name_x = icon_rect.right() + 8.0;
+        let name_x = icon_rect.right() + sc(10.0);
         let max_w = (rect.right() - 8.0 - name_x).max(20.0);
-        let mut job = LayoutJob::simple_singleline(item.price.name.clone(), FontId::proportional(BODY), TEXT);
+        let mut job =
+            LayoutJob::simple_singleline(item.price.name.clone(), FontId::proportional(sc(BODY)), TEXT);
         job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
         let galley = p.layout_job(job);
         let name_h = galley.size().y;
-        let top = rect.center().y - (name_h + SMALL + 2.0) / 2.0;
+        let top = rect.center().y - (name_h + sc(SMALL) + 2.0) / 2.0;
         p.galley(pos2(name_x, top), galley, TEXT);
         p.text(
             pos2(name_x, top + name_h + 2.0),
             Align2::LEFT_TOP,
             format_tile_value(&item.price, currency),
-            FontId::proportional(SMALL),
+            FontId::proportional(sc(SMALL)),
             if item.price.stale { STALE } else { GOLD },
         );
         let name = item.price.name.clone();
@@ -841,11 +904,11 @@ impl PricesView {
         };
 
         let width = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(vec2(width, DETAIL_H), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(width, sc(DETAIL_H)), Sense::hover());
         let p = ui.painter();
         p.rect_filled(rect, 4.0, BG_LIGHT);
         p.rect_stroke(rect, 4.0, Stroke::new(1.0, GOLD), StrokeKind::Inside);
-        let icon_rect = Rect::from_min_size(rect.min + vec2(12.0, 12.0), Vec2::splat(64.0));
+        let icon_rect = Rect::from_min_size(rect.min + vec2(sc(12.0), sc(12.0)), Vec2::splat(sc(80.0)));
         draw_icon(p, icons.get(price.icon_url.as_deref(), t), icon_rect);
 
         let x = icon_rect.right() + 14.0;
@@ -860,7 +923,7 @@ impl PricesView {
             );
             *y += size + 6.0;
         };
-        line(&mut y, price.name.clone(), HEAD, TEXT);
+        line(&mut y, price.name.clone(), sc(HEAD), TEXT);
         line(
             &mut y,
             format!(
@@ -868,10 +931,15 @@ impl PricesView {
                 fmt_num(price.value_exalted()),
                 fmt_num(price.value_divine)
             ),
-            BODY,
+            sc(BODY),
             GOLD,
         );
-        line(&mut y, format!("Categoría: {}", label(category)), SMALL, MUTED);
+        line(
+            &mut y,
+            format!("Categoría: {}", label(category)),
+            sc(SMALL),
+            MUTED,
+        );
         let source = match price.source {
             SourceId::PoeNinja => "poe.ninja",
             SourceId::Poe2Scout => "poe2scout",
@@ -881,11 +949,11 @@ impl PricesView {
             line(
                 &mut y,
                 format!("Fuente: {source} · {age} · antiguo"),
-                SMALL,
+                sc(SMALL),
                 STALE,
             );
         } else {
-            line(&mut y, format!("Fuente: {source} · {age}"), SMALL, MUTED);
+            line(&mut y, format!("Fuente: {source} · {age}"), sc(SMALL), MUTED);
         }
 
         // Gráfica de 7 días a la derecha.
@@ -920,14 +988,14 @@ fn cat_button(ui: &mut egui::Ui, name: &str, count: usize, active: bool) -> bool
         pos2(rect.left() + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         name,
-        FontId::proportional(BODY),
+        FontId::proportional(sc(BODY)),
         color,
     );
     p.text(
         pos2(rect.right() - 8.0, rect.center().y),
         Align2::RIGHT_CENTER,
         count.to_string(),
-        FontId::proportional(SMALL),
+        FontId::proportional(sc(SMALL)),
         MUTED,
     );
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
@@ -947,6 +1015,34 @@ fn draw_icon(p: &egui::Painter, tex: Option<TextureId>, rect: Rect) {
     }
 }
 
+/// Marca de tier en la esquina inferior derecha del icono («II» Greater, «III» Perfect), pequeña y con
+/// la tipografía del juego si está, como la dibuja el juego.
+fn draw_marks(painter: &egui::Painter, icon: Rect, count: u8) {
+    let text = match count {
+        2 => "II",
+        3 => "III",
+        _ => return,
+    };
+    let font = FontId::new((icon.height() * 0.28).max(9.0), crate::fonts::family());
+    let at = icon.right_bottom() - vec2(icon.width() * 0.04, icon.height() * 0.02);
+    for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+        painter.text(
+            at + vec2(dx, dy),
+            Align2::RIGHT_BOTTOM,
+            text,
+            font.clone(),
+            Color32::BLACK,
+        );
+    }
+    painter.text(
+        at,
+        Align2::RIGHT_BOTTOM,
+        text,
+        font,
+        Color32::from_rgb(230, 225, 210),
+    );
+}
+
 /// Gráfica de la serie en % (línea base en 0 %).
 #[allow(clippy::cast_precision_loss)]
 fn draw_chart(p: &egui::Painter, rect: Rect, series: &[f64]) {
@@ -954,7 +1050,7 @@ fn draw_chart(p: &egui::Painter, rect: Rect, series: &[f64]) {
         rect.left_top() - vec2(0.0, 18.0),
         Align2::LEFT_TOP,
         "Últimos 7 días",
-        FontId::proportional(SMALL),
+        FontId::proportional(sc(SMALL)),
         MUTED,
     );
     if series.len() < 2 {
@@ -962,7 +1058,7 @@ fn draw_chart(p: &egui::Painter, rect: Rect, series: &[f64]) {
             rect.center(),
             Align2::CENTER_CENTER,
             "Sin historial suficiente",
-            FontId::proportional(SMALL),
+            FontId::proportional(sc(SMALL)),
             MUTED,
         );
         return;
@@ -973,7 +1069,7 @@ fn draw_chart(p: &egui::Painter, rect: Rect, series: &[f64]) {
         rect.right_top() - vec2(0.0, 18.0),
         Align2::RIGHT_TOP,
         format!("{}{last:.1} %", if last >= 0.0 { "+" } else { "" }),
-        FontId::proportional(SMALL),
+        FontId::proportional(sc(SMALL)),
         color,
     );
     let lo = series.iter().copied().fold(0.0_f64, f64::min);
@@ -1273,5 +1369,42 @@ mod tests {
         assert_eq!(fmt_compact(37_520.0), "37.5k");
         assert_eq!(fmt_compact(6521.0), "6521");
         assert_eq!(fmt_compact(20.6), "20.6");
+    }
+
+    #[test]
+    fn tiles_add_chaos_and_divine_when_worth_one() {
+        let mut p = price("x", "X", Category::Currency, None);
+        p.chaos_per_divine = 16.0;
+        p.value_divine = 2.0;
+        assert_eq!(
+            format_tile_value(&p, RefCurrency::Exalted),
+            "800 ex · 32.0 c · 2.00 div"
+        );
+        p.value_divine = 0.1; // 40 ex, 1.6 c
+        assert_eq!(format_tile_value(&p, RefCurrency::Exalted), "40.0 ex · 1.60 c");
+        p.value_divine = 0.01; // 4 ex, 0.16 c
+        assert_eq!(format_tile_value(&p, RefCurrency::Exalted), "4.00 ex");
+    }
+
+    #[test]
+    fn tier_marks_only_when_the_icon_is_shared() {
+        let mk = |name: &str, icon: &str| {
+            let mut p = price(name, name, Category::Currency, None);
+            p.icon_url = Some(icon.into());
+            p
+        };
+        let items = build_items(vec![
+            mk("Chaos Orb", "chaos.webp"),
+            mk("Greater Chaos Orb", "chaos.webp"),
+            mk("Perfect Chaos Orb", "chaos.webp"),
+            mk("Essence of Haste", "haste.webp"),
+            mk("Greater Essence of Haste", "haste-greater.webp"),
+        ]);
+        let m = |n: &str| items.iter().find(|i| i.price.name == n).unwrap().marks;
+        assert_eq!(
+            (m("Chaos Orb"), m("Greater Chaos Orb"), m("Perfect Chaos Orb")),
+            (0, 2, 3)
+        );
+        assert_eq!(m("Greater Essence of Haste"), 0, "icono propio: sin marcas");
     }
 }

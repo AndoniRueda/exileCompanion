@@ -479,6 +479,7 @@ fn uniques_snapshots_and_appraisals() {
         asked_currency: Some("divine".into()),
         value_ex: v,
         source: "asked".into(),
+        item_json: Some(format!("{{\"name\":\"{id}\"}}")),
     };
     let mut s = SnapshotRec {
         id: 0,
@@ -503,6 +504,16 @@ fn uniques_snapshots_and_appraisals() {
         items.iter().find(|i| i.listing_id == "a").unwrap().value_ex,
         Some(7.0)
     );
+    // El objeto completo se guarda (para verlo con sus mods al volver a abrir)…
+    assert_eq!(items[0].item_json.as_deref().map(|j| j.contains("name")), Some(true));
+    // …pero solo en el snapshot más reciente.
+    let next = SnapshotRec {
+        at: Timestamp(now.0 + 60),
+        ..s.clone()
+    };
+    let id2 = c.save_snapshot(&next, &[item("c", None)]).unwrap();
+    assert!(c.snapshot_items(id).unwrap().iter().all(|i| i.item_json.is_none()));
+    assert!(c.snapshot_items(id2).unwrap()[0].item_json.is_some());
     // Snapshots de hace más de 90 días se borran al guardar uno nuevo.
     let later = SnapshotRec {
         at: Timestamp(now.0 + 91 * 86_400),
@@ -545,4 +556,27 @@ fn local_stash_items() {
     assert_eq!(c.local_items("Other").unwrap().len(), 0);
     c.remove_local_item(id).unwrap();
     assert_eq!(c.local_items("L").unwrap().len(), 0);
+}
+
+#[test]
+fn base_icons_are_kept_and_updated() {
+    let (_d, c) = open();
+    let n = c
+        .save_base_icons(
+            &[
+                ("Sapphire Ring".into(), "https://web.poecdn.com/a.png".into()),
+                ("Felt Cap".into(), "https://web.poecdn.com/b.png".into()),
+            ],
+            Timestamp(100),
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+    c.save_base_icons(
+        &[("Felt Cap".into(), "https://web.poecdn.com/c.png".into())],
+        Timestamp(200),
+    )
+    .unwrap();
+    let m = c.base_icons().unwrap();
+    assert_eq!(m.len(), 2);
+    assert_eq!(m["Felt Cap"], "https://web.poecdn.com/c.png");
 }

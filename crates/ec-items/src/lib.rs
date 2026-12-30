@@ -76,6 +76,8 @@ pub struct Item {
     pub advanced: bool,
     /// Secciones tal como las muestra el juego (sin la cabecera), para dibujar el objeto.
     pub display: Vec<Vec<Line>>,
+    /// Texto copiado tal cual (PoB2 lo lee directamente: comparación con la build, spec 008).
+    pub raw: String,
 }
 
 /// Línea del objeto para dibujarlo como en el juego.
@@ -379,6 +381,7 @@ pub fn parse(text: &str) -> Result<Item, ParseError> {
     };
 
     let mut item = Item {
+        raw: text.to_owned(),
         class,
         rarity,
         name,

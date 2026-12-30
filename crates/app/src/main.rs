@@ -3,12 +3,24 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod build;
+mod build_items;
+mod build_view;
+mod build_view_equip;
+mod build_view_gems;
+mod build_view_items;
+mod build_window;
 mod fonts;
+mod game_tooltip;
 mod hotkeys;
 mod icons;
 mod main_window;
+mod mechanics;
+mod mechanics_overlay;
 mod overlay;
 mod panel;
+mod paperdoll;
+mod pob_art;
 mod pricecheck;
 mod pricecheck_panel;
 mod prices_view;
@@ -17,6 +29,7 @@ mod stash_view;
 mod stash_window;
 mod state;
 mod tray;
+mod tree_view;
 mod units;
 
 use std::collections::HashMap;
@@ -39,7 +52,9 @@ use pricecheck_panel::{Currencies, Currency, PanelAction, PriceCheckPanel, View 
 use state::AppState;
 
 /// Títulos de las ventanas que se dibujan sobre el juego.
-const OVERLAY_TITLES: [&str; 5] = [
+const OVERLAY_TITLES: [&str; 7] = [
+    build_window::TITLE,
+    "exileCompanion recompensas",
     "exileCompanion overlay",
     "exileCompanion panel",
     "exileCompanion price check",
@@ -102,6 +117,19 @@ struct App {
     stash_icons: icons::IconTextures,
     /// Número de la última petición del alijo.
     stash_seq: u64,
+    /// Mecánicas (spec 005): hilo de escaneo, etiquetas y número de la última petición.
+    mech: Option<mechanics::Worker>,
+    mech_overlay: mechanics_overlay::MechanicsOverlay,
+    mech_seq: u64,
+    /// Build y mejoras (spec 006): estado, hilo del motor de PoB2 y ventana sobre el juego.
+    build: build::BuildState,
+    build_worker: Option<build::Worker>,
+    build_win: build_window::BuildWindow,
+    /// Lo último que se dijo al hilo de la build: pestaña o ventana abiertas.
+    build_in_use: bool,
+    build_waker: std::sync::Arc<dyn Fn() + Send + Sync>,
+    /// La ventana principal ya se maximizó una vez.
+    maximized_once: bool,
     /// Solo en depuración (`EXILE_FAKE_STASH`): datos de prueba que no deben guardarse en la configuración.
     no_save: bool,
     /// Reposo: desde cuándo (s, reloj de egui) no hay ventana principal ni panel; `None` = recortado o activo.
@@ -135,7 +163,11 @@ impl App {
                 AppEvent::Action(a) if *a == actions::PRICE_CHECK => self.on_price_check(),
                 AppEvent::Action(a) if *a == actions::PRICE_CHECK_CLOSE => self.close_price_check(),
                 AppEvent::Action(a) if *a == actions::STASH_TOGGLE => self.toggle_stash_window(),
+                AppEvent::Action(a) if *a == actions::MECH_SCAN => self.on_mech_scan(ctx),
+                AppEvent::Action(a) if *a == actions::MECH_CLOSE => self.close_mech(),
                 AppEvent::Action(a) if *a == actions::STASH_CLOSE => self.close_stash_window(),
+                AppEvent::Action(a) if *a == actions::BUILD_TOGGLE => self.toggle_build_window(),
+                AppEvent::Action(a) if *a == actions::BUILD_CLOSE => self.close_build_window(),
                 _ => {}
             }
             let before = (
@@ -155,6 +187,13 @@ impl App {
             if matches!(ev, AppEvent::Game(events::GameEvent::Background)) && self.pc_panel.is_open() {
                 self.pc_panel.had_focus = false;
                 self.close_price_check();
+            }
+            if matches!(ev, AppEvent::Game(events::GameEvent::Background)) && self.mech_overlay.is_open() {
+                self.close_mech();
+            }
+            if matches!(ev, AppEvent::Game(events::GameEvent::Background)) && self.build_win.open {
+                self.build_win.had_focus = false;
+                self.close_build_window();
             }
             if t.close_panel {
                 self.close_panel(false);
@@ -274,6 +313,10 @@ impl App {
         let active = self.state.game.hotkeys_active();
         let target = if self.pc_panel.is_open() {
             Some(actions::PRICE_CHECK_CLOSE)
+        } else if self.mech_overlay.is_open() {
+            Some(actions::MECH_CLOSE)
+        } else if self.build_win.open {
+            Some(actions::BUILD_CLOSE)
         } else if self.stash_win.open {
             Some(actions::STASH_CLOSE)
         } else {
@@ -284,6 +327,680 @@ impl App {
                 Some(a) if active => h.set_escape(true, a),
                 _ => h.set_escape(false, actions::PRICE_CHECK_CLOSE),
             }
+        }
+    }
+
+    /// Atajo de mecánicas: cierra las etiquetas si están a la vista; si no, pide **una** captura (FR-001).
+    fn on_mech_scan(&mut self, ctx: &egui::Context) {
+        if self.mech_overlay.is_open() {
+            self.close_mech();
+            return;
+        }
+        if !self.state.game.hotkeys_active() {
+            return;
+        }
+        let (Some(r), Some(league), Some(w)) = (self.state.game.rect, self.config.league.clone(), &self.mech)
+        else {
+            return;
+        };
+        self.mech_seq += 1;
+        w.scan(mechanics::ScanRequest {
+            seq: self.mech_seq,
+            game: (
+                r.x,
+                r.y,
+                u32::try_from(r.w).unwrap_or(0),
+                u32::try_from(r.h).unwrap_or(0),
+            ),
+            cursor: ec_win::input::cursor_pos(),
+            league,
+        });
+        let now = ctx.input(|i| i.time);
+        self.mech_overlay.message = Some(("Leyendo recompensas…".to_owned(), now + 10.0));
+        self.paint_while_hidden = true;
+        self.update_escape();
+    }
+
+    fn close_mech(&mut self) {
+        if !self.mech_overlay.is_open() {
+            return;
+        }
+        self.mech_overlay.close();
+        self.paint_while_hidden = true;
+        self.update_escape();
+    }
+
+    fn handle_mech_replies(&mut self, now: f64) {
+        let mut replies = Vec::new();
+        if let Some(w) = &self.mech {
+            while let Some(r) = w.try_recv() {
+                replies.push(r);
+            }
+        }
+        // Prueba con `EXILE_MECH_IMAGE` (depuración): solo al log, sin dibujar sobre el juego.
+        if cfg!(debug_assertions) && std::env::var("EXILE_MECH_IMAGE").is_ok() {
+            for r in replies {
+                match r {
+                    mechanics::Reply::Progress(_, t) => tracing::info!(%t, "mecánicas (prueba)"),
+                    mechanics::Reply::Done(_, s) => {
+                        tracing::info!(etiquetas = s.labels.len(), mejor = ?s.best, "mecánicas (prueba)");
+                    }
+                    mechanics::Reply::Failed(_, e) => tracing::info!(%e, "mecánicas (prueba)"),
+                }
+            }
+            return;
+        }
+        for r in replies {
+            self.paint_while_hidden = true;
+            match r {
+                mechanics::Reply::Progress(seq, t) if seq == self.mech_seq => {
+                    self.mech_overlay.message = Some((t, now + 120.0));
+                }
+                mechanics::Reply::Done(seq, scan) if seq == self.mech_seq => {
+                    self.mech_overlay.message = if scan.labels.is_empty() {
+                        Some(("No se ha reconocido ninguna recompensa.".to_owned(), now + 3.0))
+                    } else {
+                        None
+                    };
+                    self.mech_overlay.scan = Some(scan);
+                }
+                mechanics::Reply::Failed(seq, e) if seq == self.mech_seq => {
+                    tracing::info!(%e, "mecánicas: sin resultado");
+                    self.mech_overlay.scan = None;
+                    self.mech_overlay.message = Some((e, now + 3.0));
+                }
+                _ => {}
+            }
+        }
+        self.update_escape();
+    }
+
+    fn toggle_build_window(&mut self) {
+        if self.build_win.open {
+            self.close_build_window();
+        } else if self.state.game.hotkeys_active() {
+            self.build_win.open = true;
+            self.build_win.had_focus = false;
+            self.state.game.panel_open = true;
+            self.ensure_build();
+            self.build.check_changed();
+            self.paint_while_hidden = true;
+            self.update_escape();
+        }
+    }
+
+    fn close_build_window(&mut self) {
+        if !self.build_win.open {
+            return;
+        }
+        self.build_win.open = false;
+        self.paint_while_hidden = true;
+        self.state.game.panel_open = self.panel.is_open() || self.pc_panel.is_open() || self.stash_win.open;
+        self.update_escape();
+        if std::mem::take(&mut self.build_win.had_focus)
+            && let Some(hwnd) = ec_win::game_window::find_poe2()
+        {
+            ec_win::game_window::focus(hwnd);
+        }
+    }
+
+    /// La primera vez: busca PoB2, sus builds y las guías, y recarga la última build (solo disco).
+    fn ensure_build(&mut self) {
+        if self.build.scanned {
+            return;
+        }
+        self.build.scan(self.config.build.pob2_dir.as_deref());
+        self.ensure_build_worker();
+        if let Some(g) = &self.config.build.guide {
+            self.build.guide = self.build.guides.iter().position(|x| &x.name == g);
+        }
+        // Guía de PoB2 guardada (fase 4b): se lee después de cargar la build propia.
+        let guide = match self.config.build.guide_source.as_deref() {
+            Some("code") => ec_build::pob::read_build(&self.guide_code_path()).ok(),
+            Some(path) => ec_build::pob::read_build(std::path::Path::new(path)).ok(),
+            None => None,
+        };
+        self.build.guide_xml = guide;
+        // «Actual»: la elegida a mano o, si no, la build del personaje importada más reciente.
+        if let Some(path) = self.config.build.character_build.clone() {
+            self.run_build(build_view::BuildCommand::LoadFile(path.into()));
+            return;
+        }
+        if let Some(c) = self.build.builds_dir.clone().and_then(|dir| {
+            use ec_build::character::CharacterSource;
+            ec_build::character::PobFolder { dir }.latest()
+        }) {
+            tracing::info!(build = %c.file.name, "build: personaje importado más reciente");
+            let path = c.file.path.clone();
+            self.build.character = Some(c);
+            self.run_build(build_view::BuildCommand::LoadFile(path));
+            return;
+        }
+        match self.config.build.last_build.clone().as_deref() {
+            Some("code") => {
+                let path = self.last_code_path();
+                if let Ok(xml) = ec_build::pob::read_build(&path) {
+                    self.build.source = Some(build::Source::Code);
+                    self.send_build_load(xml);
+                }
+            }
+            Some(path) => self.run_build(build_view::BuildCommand::LoadFile(path.into())),
+            None => {}
+        }
+    }
+
+    fn guide_code_path(&self) -> std::path::PathBuf {
+        self.paths.data_dir.join("build").join("guide.xml")
+    }
+
+    fn last_code_path(&self) -> std::path::PathBuf {
+        self.paths.data_dir.join("build").join("last.xml")
+    }
+
+    /// Hilo del motor para la instalación de PoB2 encontrada (se rehace si cambia la carpeta).
+    fn ensure_build_worker(&mut self) {
+        let Some(dir) = self.build.install.as_ref().map(|i| i.dir.clone()) else {
+            self.build_worker = None;
+            return;
+        };
+        if self.build_worker.as_ref().is_some_and(|w| w.dir == dir) {
+            return;
+        }
+        let ctx = self.build_waker.clone();
+        self.build_worker = build::Worker::spawn(dir, move || ctx());
+        self.build_in_use = false;
+    }
+
+    fn send_build_load(&mut self, xml: String) {
+        self.build.seq += 1;
+        self.build.busy = Some("Cargando la build…".to_owned());
+        self.build.error = None;
+        self.build.changed_on_disk = false;
+        self.build.main_chosen = self
+            .build
+            .main_key()
+            .and_then(|k| self.config.build.main_skill.get(&k).cloned());
+        let opts = ec_build::engine::LoadOptions {
+            main: self.wanted_main(),
+            config: self
+                .build
+                .main_key()
+                .and_then(|k| self.config.build.combat.get(&k).cloned())
+                .unwrap_or_default(),
+        };
+        if let Some(w) = &self.build_worker {
+            w.send(build::Job::Load {
+                seq: self.build.seq,
+                xml,
+                opts,
+            });
+        } else {
+            self.build.busy = None;
+            self.build.error = Some("Hace falta Path of Building 2 para calcular la build.".to_owned());
+        }
+    }
+
+    /// Guía `.build` elegida (o ninguna).
+    fn select_guide(&mut self, g: Option<usize>) {
+        self.build.guide_main = None;
+        self.build.guide = g;
+        if let (Some(g), Some(l)) = (g.and_then(|i| self.build.guides.get(i)), &self.build.loaded) {
+            self.build.stage = ec_build::guide::suggest_stage(g, u32::from(l.character.level));
+        }
+        self.config.build.guide = g.and_then(|i| self.build.guides.get(i)).map(|x| x.name.clone());
+        // Una guía .build sustituye a la de código de PoB (fase 4b): sus árboles y gemas van a Mejorado.
+        self.build.guide_dump = None;
+        self.build.guide_stage = None;
+        if g.is_some() {
+            self.config.build.guide_source = None;
+            self.build.guide_xml = None;
+        }
+        self.save_config();
+        if g.is_some() {
+            self.send_load_guide();
+        } else {
+            self.send_loadouts();
+        }
+    }
+
+    /// Skill principal elegida (o automática): se recuerda para la build y se recarga, porque con otra
+    /// skill cambian DPS, valoraciones y propuestas.
+    fn set_main_skill(&mut self, m: Option<String>) {
+        let Some(k) = self.build.main_key() else { return };
+        match m {
+            Some(m) => self.config.build.main_skill.insert(k, m),
+            None => self.config.build.main_skill.remove(&k),
+        };
+        self.save_config();
+        self.run_build(build_view::BuildCommand::Reload);
+    }
+
+    /// Skill principal que se pide al cargar: la elegida para esta build o, si no, la de la guía.
+    fn wanted_main(&self) -> Option<String> {
+        self.build
+            .main_key()
+            .and_then(|k| self.config.build.main_skill.get(&k).cloned())
+            .or_else(|| self.build.guide_main.clone())
+    }
+
+    fn run_build(&mut self, cmd: build_view::BuildCommand) {
+        use build_view::BuildCommand as C;
+        let appraise = matches!(cmd, C::Appraise(_));
+        match cmd {
+            C::Rescan => {
+                self.build.scan(self.config.build.pob2_dir.as_deref());
+                self.ensure_build_worker();
+            }
+            C::SetPobDir(dir) => {
+                if ec_build::pob::is_pob2_dir(std::path::Path::new(&dir)) {
+                    self.config.build.pob2_dir = Some(dir);
+                    self.save_config();
+                    self.build.error = None;
+                    self.run_build(C::Rescan);
+                } else {
+                    self.build.error = Some("Esa carpeta no es una instalación de Path of Building 2 (falta lua51.dll o sus scripts).".to_owned());
+                }
+            }
+            C::LoadFile(path) => match ec_build::pob::read_build(&path) {
+                Ok(xml) => {
+                    let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    self.config.build.last_build = Some(path.display().to_string());
+                    self.save_config();
+                    self.build.source = Some(build::Source::File { path, modified });
+                    self.send_build_load(xml);
+                }
+                Err(e) => self.build.error = Some(e),
+            },
+            C::LoadCode => self.load_code(),
+            C::Reload => match self.build.source.clone() {
+                Some(build::Source::File { path, .. }) => self.run_build(C::LoadFile(path)),
+                Some(build::Source::Code) => {
+                    if let Ok(xml) = ec_build::pob::read_build(&self.last_code_path()) {
+                        self.send_build_load(xml);
+                    }
+                }
+                None => {}
+            },
+            C::SetActive { items, skills, tree } => {
+                self.build.seq += 1;
+                if let Some(w) = &self.build_worker {
+                    w.send(build::Job::SetActive {
+                        seq: self.build.seq,
+                        items,
+                        skills,
+                        tree,
+                    });
+                }
+            }
+            C::Proposals(slot) => {
+                self.build.seq += 1;
+                self.build.proposals.insert(slot.clone(), None);
+                if let Some(w) = &self.build_worker {
+                    w.send(build::Job::Proposals {
+                        seq: self.build.seq,
+                        slot,
+                    });
+                }
+            }
+            C::Cancel => {
+                if let Some(w) = &self.build_worker {
+                    w.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            C::OpenTrade(id) | C::Appraise(id) => self.build_trade(id, appraise),
+            other @ (C::LoadGuideCode
+            | C::ClearGuide
+            | C::SetStage(_)
+            | C::ProposalsAll
+            | C::SetMainSkill(_)
+            | C::SetCombat(_)
+            | C::ChooseCharacter(_)
+            | C::UpdateInPob) => self.run_build_loadouts(other),
+            other @ (C::SetBudget { .. }
+            | C::ClearSlotBudget(_)
+            | C::RealItems(_)
+            | C::StartPlan
+            | C::StopPlan
+            | C::TogglePlanSlot(_)
+            | C::UseStashCurrency
+            | C::CopyText(_)
+            | C::OpenUrl(_)
+            | C::SetComparePc(_)) => self.run_build_items(other),
+            C::SelectGuide(g) => self.select_guide(g),
+        }
+    }
+
+    fn load_code(&mut self) {
+        match ec_build::pob::decode_code(&self.build.code_input) {
+            Ok(xml) => {
+                let path = self.last_code_path();
+                if let Some(d) = path.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                if let Err(e) = std::fs::write(&path, &xml) {
+                    tracing::warn!(%e, "build: no se pudo guardar el código");
+                }
+                self.config.build.last_build = Some("code".to_owned());
+                self.save_config();
+                self.build.code_input.clear();
+                self.build.source = Some(build::Source::Code);
+                self.send_build_load(xml);
+            }
+            Err(e) => self.build.error = Some(e.to_string()),
+        }
+    }
+
+    /// «Buscar en trade» (solo la URL; abre el navegador) o «Tasar» (una búsqueda) de una propuesta.
+    fn build_trade(&mut self, id: String, appraise: bool) {
+        let Some(p) = self.build.find_proposal(&id) else {
+            return;
+        };
+        // La URL ya está: abrir el navegador no necesita al hilo del trade.
+        if !appraise && let Some(url) = self.build.trade.get(&id).and_then(|t| t.url.clone()) {
+            if let Err(e) = ec_win::shell::open_trade_url(&url) {
+                tracing::warn!(%e, "no se pudo abrir el navegador");
+            }
+            return;
+        }
+        let spec = Box::new(self.with_budget(p.trade.clone(), &p.slot.clone()));
+        let Some(league) = self.config.league.clone() else {
+            self.build.error = Some("Aún no hay liga: abre el juego o elige la liga en Ajustes.".to_owned());
+            return;
+        };
+        let rates = self.currency_rates();
+        let st = self.build.trade.entry(id.clone()).or_default();
+        if appraise {
+            st.busy = true;
+            st.error = None;
+        } else {
+            st.open_when_ready = true;
+        }
+        if let Some(w) = &self.pricecheck {
+            w.trade(TradeRequest::Proposal {
+                seq: self.build.seq_trade(),
+                league,
+                id,
+                spec,
+                appraise,
+                rates,
+            });
+        }
+    }
+
+    /// Respuesta del trade a una propuesta de mejora (spec 006).
+    fn on_build_trade(&mut self, r: Reply) {
+        match r {
+            r @ Reply::RealItems { .. } => self.on_real_items(r),
+            Reply::Proposal(seq, t) if seq == self.build.seq_trade() => {
+                self.paint_while_hidden = true;
+                if let Some(url) = self.build.on_trade(*t, Self::rates_clock())
+                    && let Err(e) = ec_win::shell::open_trade_url(&url)
+                {
+                    tracing::warn!(%e, "no se pudo abrir el navegador");
+                }
+            }
+            Reply::ProposalFailed(seq, id, e) if seq == self.build.seq_trade() => {
+                let st = self.build.trade.entry(id).or_default();
+                st.busy = false;
+                st.open_when_ready = false;
+                st.error = Some(e.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    /// Respuestas del hilo de la build, y aviso al hilo de si la build está en uso.
+    fn handle_build(&mut self) {
+        let in_use = self.build_win.open || (!self.main_hidden && self.window.tab == main_window::Tab::Build);
+        // Imágenes de PoB2 e iconos solo mientras se ve la build (spec 009 FR-011).
+        if in_use {
+            // Una vez por sesión: es una consulta a la caché, no se repite en cada frame.
+            if !self.build.unique_icons_read && self.build.loaded.is_some() {
+                self.build.unique_icons_read = true;
+                self.build.unique_icons = self.unique_icon_urls();
+                let (base, lineage) = self.base_icon_urls();
+                self.build.base_icons.extend(base);
+                self.build.lineage = lineage;
+            }
+        } else if self.build.art.is_some() || self.build.tree_art.is_some() {
+            self.build.art = None;
+            self.build.tree_art = None;
+            self.build.gem_art = None;
+            if let Some(i) = self.build.icons.as_mut() {
+                i.clear();
+            }
+        }
+        if let Some(w) = &self.build_worker {
+            if in_use != self.build_in_use {
+                self.build_in_use = in_use;
+                w.send(build::Job::KeepAlive(if in_use {
+                    build::KEEP_ALIVE_OPEN
+                } else {
+                    build::KEEP_ALIVE_CLOSED
+                }));
+            }
+            let mut got = false;
+            let mut follow = None;
+            while let Some(r) = w.try_recv() {
+                follow = self.build.on_reply(r).or(follow);
+                got = true;
+            }
+            if got {
+                self.paint_while_hidden = true;
+            }
+            match follow {
+                Some(build::FollowUp::LoadGuide) => self.send_load_guide(),
+                Some(build::FollowUp::PickStage) => self.pick_stage(),
+                Some(build::FollowUp::Loadouts) => {
+                    self.send_loadouts();
+                    // El plan esperaba propuestas: ya están.
+                    if self.build.plan.running
+                        && self.build.plan.proposals_asked
+                        && self.build.plan.pending.is_empty()
+                        && self.build.plan.done.is_empty()
+                    {
+                        self.continue_plan();
+                    }
+                }
+                Some(build::FollowUp::PlanReady) => self.plan_ready(),
+                Some(build::FollowUp::ProposalsAll) => {
+                    self.run_build_loadouts(build_view::BuildCommand::ProposalsAll);
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn send_load_guide(&mut self) {
+        // Guía .build: árbol y gemas importados por PoB2 desde cada etapa.
+        if self.build.guide_xml.is_none()
+            && let (Some(g), Some(w)) = (
+                self.build.guide.and_then(|i| self.build.guides.get(i)),
+                &self.build_worker,
+            )
+        {
+            let files: Vec<(String, String)> = g
+                .stages
+                .iter()
+                .filter_map(|st| Some((st.name.clone(), std::fs::read_to_string(st.path.as_ref()?).ok()?)))
+                .collect();
+            self.build.seq += 1;
+            self.build.busy = Some("Leyendo la guía .build…".to_owned());
+            w.send(build::Job::LoadPlanner {
+                seq: self.build.seq,
+                files,
+            });
+            return;
+        }
+        let (Some(xml), Some(w)) = (self.build.guide_xml.clone(), &self.build_worker) else {
+            return;
+        };
+        self.build.seq += 1;
+        self.build.busy = Some("Leyendo la guía…".to_owned());
+        w.send(build::Job::LoadGuide {
+            seq: self.build.seq,
+            xml,
+        });
+    }
+
+    /// Guía leída: la etapa recordada para esta guía o la sugerida por el nivel.
+    fn pick_stage(&mut self) {
+        let Some(d) = &self.build.guide_dump else { return };
+        let key = build::guide_key(d);
+        let level = self.build.loaded.as_ref().map_or(1, |l| l.audit.level);
+        let n = d.stages().len();
+        let stage = self
+            .config
+            .build
+            .guide_stage
+            .get(&key)
+            .copied()
+            .filter(|i| *i < n)
+            .unwrap_or_else(|| d.suggest(level));
+        self.build.guide_stage = Some(stage);
+        self.build.stage = stage;
+        // La skill principal de la guía en esa etapa, si la llevas y no elegiste otra: la build se
+        // recalcula con ella (su DPS es el que cuenta para las mejoras).
+        let guide_main = d.main_skill_for(stage);
+        let chosen = self
+            .build
+            .main_key()
+            .is_some_and(|k| self.config.build.main_skill.contains_key(&k));
+        let current = self
+            .build
+            .loaded
+            .as_ref()
+            .and_then(|l| l.character.main_skill.clone());
+        let has = guide_main.as_ref().is_some_and(|g| {
+            self.build
+                .main_options()
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(g))
+        });
+        if !chosen
+            && has
+            && guide_main != self.build.guide_main
+            && !guide_main
+                .as_deref()
+                .zip(current.as_deref())
+                .is_some_and(|(g, c)| g.eq_ignore_ascii_case(c))
+        {
+            self.build.guide_main = guide_main;
+            self.run_build(build_view::BuildCommand::Reload);
+            return;
+        }
+        self.send_loadouts();
+    }
+
+    fn send_loadouts(&mut self) {
+        let Some(w) = &self.build_worker else { return };
+        if self.build.loaded.is_none() {
+            return;
+        }
+        self.build.seq += 1;
+        let stage = self.build.guide_dump.as_ref().and(self.build.guide_stage);
+        w.send(build::Job::Loadouts {
+            seq: self.build.seq,
+            stage,
+            proposals: self.build.proposals_done(),
+        });
+    }
+
+    /// Órdenes de la fase 4b (guía de PoB2, etapas, PoB2).
+    fn run_build_loadouts(&mut self, cmd: build_view::BuildCommand) {
+        use build_view::BuildCommand as C;
+        match cmd {
+            C::LoadGuideCode => match ec_build::pob::decode_code(&self.build.guide_input) {
+                Ok(xml) => {
+                    let path = self.guide_code_path();
+                    if let Some(d) = path.parent() {
+                        let _ = std::fs::create_dir_all(d);
+                    }
+                    if let Err(e) = std::fs::write(&path, &xml) {
+                        tracing::warn!(%e, "build: no se pudo guardar la guía");
+                    }
+                    self.config.build.guide_source = Some("code".to_owned());
+                    self.save_config();
+                    self.build.guide_input.clear();
+                    self.build.guide_xml = Some(xml);
+                    self.build.guide_dump = None;
+                    self.build.error = None;
+                    self.send_load_guide();
+                }
+                Err(e) => self.build.error = Some(e.to_string()),
+            },
+            C::ClearGuide => {
+                self.build.guide_main = None;
+                self.config.build.guide_source = None;
+                self.save_config();
+                self.build.guide_xml = None;
+                self.build.guide_dump = None;
+                self.build.guide_stage = None;
+                self.send_loadouts();
+            }
+            C::SetStage(i) => {
+                if let Some(d) = &self.build.guide_dump {
+                    self.config.build.guide_stage.insert(build::guide_key(d), i);
+                    self.save_config();
+                }
+                self.build.guide_stage = Some(i);
+                // Con una guía .build, las etapas del volcado van en el mismo orden que sus archivos.
+                self.build.stage = i;
+                self.send_loadouts();
+            }
+            C::SetMainSkill(m) => self.set_main_skill(m),
+            C::SetCombat(c) => {
+                if let Some(k) = self.build.main_key() {
+                    let c: std::collections::BTreeMap<String, f64> = c
+                        .into_iter()
+                        .filter(|(_, v)| *v != 0)
+                        .map(|(k, v)| (k, f64::from(v)))
+                        .collect();
+                    if c.is_empty() {
+                        self.config.build.combat.remove(&k);
+                    } else {
+                        self.config.build.combat.insert(k, c);
+                    }
+                    self.save_config();
+                    self.run_build(build_view::BuildCommand::Reload);
+                }
+            }
+            C::ProposalsAll => {
+                self.build.seq += 1;
+                if let Some(w) = &self.build_worker {
+                    w.send(build::Job::ProposalsAll { seq: self.build.seq });
+                }
+            }
+            C::ChooseCharacter(path) => {
+                self.config.build.character_build = path.as_ref().map(|p| p.display().to_string());
+                self.save_config();
+                self.build.scanned = false;
+                self.build.character = None;
+                self.ensure_build();
+            }
+            C::UpdateInPob => {
+                let Some(dir) = self.build.install.as_ref().map(|i| i.dir.clone()) else {
+                    return;
+                };
+                let exe = dir.join("Path of Building-PoE2.exe");
+                let name = match &self.build.source {
+                    Some(build::Source::File { path, .. }) => path
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    _ => "tu personaje".to_owned(),
+                };
+                self.build.pob_note = Some(match ec_win::apps::focus_or_launch(&exe) {
+                    Ok(_) => format!(
+                        "En PoB2: abre «{name}», pulsa Importar (Import/Export) y guarda con Ctrl+S. Aquí se actualiza solo."
+                    ),
+                    Err(e) => {
+                        format!("No se pudo abrir PoB2 ({e}). Ábrelo a mano, importa tu personaje y guarda.")
+                    }
+                });
+            }
+            other => self.run_build(other),
         }
     }
 
@@ -327,10 +1044,39 @@ impl App {
         self.stash.set_local(recs);
     }
 
+    /// Comprueba si el proceso de login ya terminó (sin bloquear): 0 guardó la sesión, 2 cancelaste, 1 falló.
+    fn poll_login(&mut self) {
+        let Some(child) = self.stash.login.child.as_mut() else {
+            return;
+        };
+        let Ok(Some(status)) = child.try_wait() else {
+            return;
+        };
+        self.stash.login.child = None;
+        self.stash.login.busy = false;
+        match status.code() {
+            Some(0) => {
+                tracing::info!("alijo: sesión del trade obtenida con el login");
+                self.stash.session.saved = true;
+                self.stash.errors.clear();
+                if let Some(w) = &self.pricecheck {
+                    w.trade(TradeRequest::ReloadSession);
+                }
+            }
+            Some(2) => {} // cancelado: sin mensaje
+            _ => self
+                .stash
+                .errors
+                .push("No se pudo obtener la sesión en la ventana de login.".to_owned()),
+        }
+        self.paint_while_hidden = true;
+    }
+
     fn ensure_stash_loaded(&mut self) {
         if self.stash.loaded_once {
             return;
         }
+        self.stash.session.saved = pricecheck::session_path(&self.paths.data_dir.join("trade")).exists();
         self.reload_local();
         if let (Some(league), Some(account)) = (self.config.league.as_deref(), self.config.account.as_deref())
         {
@@ -350,6 +1096,7 @@ impl App {
         self.stash.revalue(&p);
     }
 
+    #[allow(clippy::too_many_lines)] // una rama por orden del alijo; partirlo solo esparciría el estado
     fn run_stash(&mut self, cmd: stash_view::StashCommand) {
         use stash_view::StashCommand as C;
         let league = self.config.league.clone();
@@ -360,6 +1107,53 @@ impl App {
                 self.save_config();
                 self.stash = stash::StashState::default();
                 self.ensure_stash_loaded();
+            }
+            C::StartSessionLogin => {
+                if self.stash.login.child.is_some() {
+                    return;
+                }
+                let path = pricecheck::session_path(&self.paths.data_dir.join("trade"));
+                match std::env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|exe| {
+                        std::process::Command::new(exe)
+                            .arg("--login")
+                            .arg(&path)
+                            .spawn()
+                            .map_err(|e| e.to_string())
+                    }) {
+                    Ok(child) => {
+                        self.stash.login.busy = true;
+                        self.stash.login.child = Some(child);
+                        self.stash.errors.clear();
+                    }
+                    Err(e) => self
+                        .stash
+                        .errors
+                        .push(format!("No se pudo abrir la ventana de login: {e}")),
+                }
+            }
+            C::SetSession(v) => {
+                let path = pricecheck::session_path(&self.paths.data_dir.join("trade"));
+                match ec_win::secret::save(&path, &v) {
+                    Ok(()) => {
+                        tracing::info!("alijo: sesión del trade guardada (cifrada)");
+                        self.stash.session.saved = true;
+                        self.stash.errors.clear();
+                        if let Some(w) = &self.pricecheck {
+                            w.trade(TradeRequest::ReloadSession);
+                        }
+                    }
+                    Err(e) => self.stash.errors.push(e.to_string()),
+                }
+            }
+            C::ClearSession => {
+                let path = pricecheck::session_path(&self.paths.data_dir.join("trade"));
+                let _ = std::fs::remove_file(path);
+                self.stash.session.saved = false;
+                if let Some(w) = &self.pricecheck {
+                    w.trade(TradeRequest::ReloadSession);
+                }
             }
             C::Refresh => {
                 let (Some(league), Some(account)) = (league, self.config.account.clone()) else {
@@ -466,6 +1260,11 @@ impl App {
                 self.stash.load_wait = None;
             }
             Reply::StashListings(seq, results) if seq == self.stash.seq => {
+                let items: Vec<ec_trade::client::ListedItem> = results
+                    .iter()
+                    .map(|r| ec_trade::listed_item(&r["item"]))
+                    .collect();
+                self.on_base_icons(&ec_trade::base_icons(&items.iter().collect::<Vec<_>>()));
                 self.stash.add_listings(&results);
                 self.stash_prices_revalue();
             }
@@ -508,6 +1307,12 @@ impl App {
                 self.stash_prices_revalue();
                 self.stash.update_snapshot(self.cache.as_ref(), &league, &account);
             }
+            // El plan de compras espera al límite del trade (spec 008).
+            Reply::Waiting(seq, w) if seq == self.build.seq_trade() => {
+                #[allow(clippy::cast_precision_loss)]
+                let until = Self::rates_clock() + w as f64;
+                self.build.plan.wait_until = Some(until);
+            }
             Reply::Waiting(seq, w) if seq == self.stash.seq => {
                 #[allow(clippy::cast_precision_loss)]
                 let until = Self::rates_clock() + w as f64;
@@ -523,6 +1328,60 @@ impl App {
 
     /// Monedas del trade (ids de poe.ninja Currency): Exalted por unidad e icono. Se recalculan como mucho
     /// cada 30 s (no en cada frame).
+    /// Iconos por base vistos en los anuncios: a la caché y al muñeco (spec 009).
+    fn on_base_icons(&mut self, icons: &[(String, String)]) {
+        if icons.is_empty() {
+            return;
+        }
+        if let Some(c) = &self.cache
+            && let Err(e) = c.save_base_icons(icons, time::Timestamp::now())
+        {
+            tracing::warn!(%e, "no se pudieron guardar los iconos por base");
+        }
+        self.build.base_icons.extend(icons.iter().cloned());
+    }
+
+    /// Iconos por base guardados y los de las gemas con precio (supports de linaje), por nombre.
+    /// Base o gema → icono (caché del trade y gemas con precio) y los nombres de los supports de linaje.
+    fn base_icon_urls(&self) -> (HashMap<String, String>, std::collections::HashSet<String>) {
+        let mut lineage = std::collections::HashSet::new();
+        let Some(cache) = self.cache.as_ref() else {
+            return (HashMap::new(), lineage);
+        };
+        let mut m = cache.base_icons().unwrap_or_default();
+        if let Some(league) = self.config.league.as_deref() {
+            for p in cache
+                .all_prices(league, time::Timestamp::now())
+                .unwrap_or_default()
+            {
+                // Las gemas sin tallar no: su icono genérico no es el de ninguna gema concreta.
+                if p.category.contains("Gem")
+                    && !p.category.contains("Uncut")
+                    && let Some(i) = p.icon_url
+                {
+                    if p.category.contains("Lineage") {
+                        lineage.insert(p.name.clone());
+                    }
+                    m.entry(p.name).or_insert(i);
+                }
+            }
+        }
+        (m, lineage)
+    }
+
+    /// Nombre → URL del icono de cada único con precio (para el muñeco, spec 009).
+    fn unique_icon_urls(&self) -> HashMap<String, String> {
+        let (Some(cache), Some(league)) = (self.cache.as_ref(), self.config.league.as_deref()) else {
+            return HashMap::new();
+        };
+        cache
+            .uniques_with_icons(league)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, _, _, icon)| (name, icon))
+            .collect()
+    }
+
     fn currencies(&mut self) -> Currencies {
         let now = Self::rates_clock();
         if self.rates.1.is_empty() || now - self.rates.0 > 30.0 {
@@ -576,6 +1435,9 @@ impl App {
             || self.pc_panel.is_open()
             || self.panel.is_open()
             || self.stash_win.open
+            || self.build_win.open
+            || self.build.busy.is_some()
+            || self.mech_overlay.is_open()
             || self.stash.busy()
             || self.stash.appraising.is_some();
         if busy {
@@ -593,6 +1455,8 @@ impl App {
         }
     }
 
+    // Reparto de respuestas: un brazo corto por tipo; partirlo solo esparciría el `match`.
+    #[allow(clippy::too_many_lines)]
     fn handle_pricecheck_replies(&mut self, now: f64) {
         let mut replies = Vec::new();
         if let Some(w) = &self.pricecheck {
@@ -611,6 +1475,10 @@ impl App {
                 | Reply::Waiting(..)) => {
                     self.paint_while_hidden = true;
                     self.on_stash_reply(r);
+                }
+                Reply::BaseIcons(v) => self.on_base_icons(&v),
+                r @ (Reply::Proposal(..) | Reply::ProposalFailed(..) | Reply::RealItems { .. }) => {
+                    self.on_build_trade(r);
                 }
                 Reply::Copied(Ok(item)) => self.on_item(*item, now),
                 Reply::Copied(Err(CopyError::NoItem)) => {
@@ -746,6 +1614,8 @@ impl App {
                 .as_ref()
                 .and_then(|c| c.check_history(&league, &item.base, 5).ok())
                 .unwrap_or_default();
+            // Con la build cargada: qué haría el objeto frente a lo que llevas (spec 008 US4).
+            self.compare_with_build(&item.raw.clone());
             let rates = self.currency_rates();
             self.pc_seq += 1;
             if let Some(w) = &self.pricecheck {
@@ -793,6 +1663,10 @@ impl App {
     fn show_main(&mut self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        // La primera vez, a pantalla completa (maximizada); después respeta lo que haga el usuario.
+        if !std::mem::replace(&mut self.maximized_once, true) {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.main_hidden = false;
     }
@@ -874,6 +1748,7 @@ impl App {
                 }
             }
             UiCommand::Stash(c) => self.run_stash(c),
+            UiCommand::Build(c) => self.run_build_loadouts(c),
             UiCommand::SetCopyChord(c) => {
                 self.config.price_check.copy_chord = c;
                 self.save_config();
@@ -935,6 +1810,9 @@ impl eframe::App for App {
         // Las respuestas del price check llegan aunque la ventana principal esté oculta.
         let now = ctx.input(|i| i.time);
         self.handle_pricecheck_replies(now);
+        self.handle_mech_replies(now);
+        self.handle_build();
+        self.poll_login();
         // Alijo: reintento automático cuando termina la espera que pidió el trade.
         if let Some(at) = self.stash.retry_at {
             let left = at - Self::rates_clock();
@@ -950,7 +1828,10 @@ impl eframe::App for App {
         // Con la ventana oculta eframe no llama a ui(); lo pedimos solo cuando hay algo nuevo que pintar
         // (pedirlo siempre provoca un bucle de repintado a ~9 fps). Con el panel del price check abierto
         // sí hace falta en cada frame (se redibuja cada 100 ms solo mientras está abierto).
-        let pc_open = self.pc_panel.is_open() || self.stash_win.open;
+        let pc_open = self.pc_panel.is_open()
+            || self.stash_win.open
+            || self.build_win.open
+            || self.mech_overlay.is_open();
         self.maybe_trim_memory(ctx, now);
         if self.main_hidden && (std::mem::take(&mut self.paint_while_hidden) || pc_open) {
             ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
@@ -971,10 +1852,26 @@ impl eframe::App for App {
 
         if !self.main_hidden {
             let mut commands = Vec::new();
+            // Escala por la resolución del monitor: 1 en 720p y 1080p, proporcional por encima (1440p ≈ 1,33).
+            if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
+                prices_view::set_scale((m.y / 1080.0).clamp(1.0, 1.6));
+            }
             if self.window.tab == main_window::Tab::Alijo {
                 self.ensure_stash_loaded();
             }
+            if self.window.tab == main_window::Tab::Build {
+                self.ensure_build();
+                if self.build.busy.is_none() {
+                    self.build.check_changed();
+                    // PoB2 guardó la build: se recarga y recalcula sola.
+                    if self.build.changed_on_disk {
+                        tracing::info!("build: cambiada en PoB2, se recarga");
+                        self.run_build(build_view::BuildCommand::Reload);
+                    }
+                }
+            }
             let units = self.units();
+            let budget = self.budget_view();
             let sargs = stash_window::Args {
                 account: self.config.account.as_deref(),
                 league: self.config.league.as_deref(),
@@ -992,11 +1889,18 @@ impl eframe::App for App {
                 cache: self.cache.as_ref(),
                 last_fetch: self.last_fetch,
             };
+            let bctx = build_view::BuildCtx {
+                units,
+                epoch: Self::rates_clock(),
+                compact: false,
+                budget,
+            };
             self.window.ui(
                 ui,
                 &view,
                 (&mut self.stash, &mut self.stash_icons),
                 &sargs,
+                (&mut self.build, &bctx),
                 &mut commands,
             );
             for c in commands {
@@ -1035,6 +1939,11 @@ impl eframe::App for App {
 
         // Siempre: con el panel cerrado mantiene sus ventanas ocultas (no se destruyen).
         {
+            self.pc_panel.build_cmp = if self.pc_panel.is_open() {
+                self.build_cmp_view()
+            } else {
+                None
+            };
             let rates = if self.pc_panel.is_open() {
                 self.currencies()
             } else {
@@ -1101,6 +2010,38 @@ impl eframe::App for App {
             }
         }
 
+        // Build sobre el juego (siempre: cerrada mantiene su ventana oculta).
+        {
+            let units = if self.build_win.open {
+                self.units()
+            } else {
+                units::Units::default()
+            };
+            let acts = self.build_win.show(
+                &ctx,
+                &self.state.game,
+                &mut self.build,
+                units,
+                Self::rates_clock(),
+            );
+            for a in acts {
+                match a {
+                    build_window::WindowAction::Close => self.close_build_window(),
+                    build_window::WindowAction::Build(c) => self.run_build_loadouts(c),
+                }
+            }
+        }
+
+        // Etiquetas de las recompensas de mecánicas (siempre: cerradas mantienen su ventana oculta).
+        {
+            let units = if self.mech_overlay.is_open() {
+                self.units()
+            } else {
+                units::Units::default()
+            };
+            self.mech_overlay.show(&ctx, &self.state.game, units);
+        }
+
         // Las ventanas sobre el juego no salen en Alt+Tab (solo la ventana principal).
         for title in OVERLAY_TITLES {
             let _ = ec_win::window_style::hide_from_alt_tab(title);
@@ -1118,6 +2059,9 @@ impl eframe::App for App {
         self.window.icons.shutdown();
         self.pc_panel.shutdown();
         self.stash_icons.shutdown();
+        if let Some(i) = self.build.icons.as_mut() {
+            i.shutdown();
+        }
         self.save_config();
         tracing::info!("salida");
     }
@@ -1131,7 +2075,34 @@ impl eframe::App for App {
 
 // Arranque lineal y comentado paso a paso; partirlo solo movería el orden de inicialización a otro sitio.
 #[allow(clippy::too_many_lines)]
+/// Subproceso `--login`: abre la ventana de GGG, cifra el `POESESSID` en `path` y devuelve el código de
+/// salida (0 guardada, 2 cancelada, 1 error). El texto en claro nunca sale de este proceso.
+fn run_login(path: &std::path::Path) -> i32 {
+    match ec_win::login::capture_session() {
+        Some(session) => match ec_win::secret::save(path, &session) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        },
+        None => 2,
+    }
+}
+
+#[allow(clippy::too_many_lines)] // arranque: subprocesos, instancia única, configuración y ventana
 fn main() -> eframe::Result {
+    // Proceso del motor de PoB2 (spec 006): el mismo exe, sin ventana ni instancia única.
+    let raw: Vec<String> = std::env::args().collect();
+    if raw.iter().any(|a| a == ec_build::worker_flag()) {
+        std::process::exit(ec_build::worker::run(&raw));
+    }
+    // Login de GGG (spec: sesión del alijo): el mismo exe abre una ventana WebView2, obtiene el
+    // POESESSID, lo cifra con DPAPI en la ruta dada y sale. Sin ventana de la app ni instancia única.
+    if let Some(i) = raw.iter().position(|a| a == "--login") {
+        let code = match raw.get(i + 1) {
+            Some(path) => run_login(std::path::Path::new(path)),
+            None => 1,
+        };
+        std::process::exit(code);
+    }
     let args = Args::parse();
 
     // FR-018: una sola instancia. La segunda avisa a la primera y termina.
@@ -1168,6 +2139,7 @@ fn main() -> eframe::Result {
         .with_title("exileCompanion")
         .with_app_id("exileCompanion")
         .with_inner_size([1300.0, 640.0])
+        .with_maximized(!args.minimized)
         .with_min_inner_size([520.0, 320.0])
         .with_visible(!args.minimized);
     if let Some(icon) = icon {
@@ -1243,9 +2215,19 @@ fn main() -> eframe::Result {
             let pc_icon_ctx = cc.egui_ctx.clone();
             let pc_icons =
                 ec_icons::IconService::new(paths.icons_dir(), move || pc_icon_ctx.request_repaint());
+            let mech_ctx = cc.egui_ctx.clone();
+            let mech = mechanics::Worker::spawn(paths.cache_db(), paths.icons_dir(), move || {
+                mech_ctx.request_repaint();
+            });
+            let build_ctx = cc.egui_ctx.clone();
+            let build_waker: std::sync::Arc<dyn Fn() + Send + Sync> =
+                std::sync::Arc::new(move || build_ctx.request_repaint());
             let st_icon_ctx = cc.egui_ctx.clone();
             let st_icons =
                 ec_icons::IconService::new_large(paths.icons_dir(), move || st_icon_ctx.request_repaint());
+            let bi_ctx = cc.egui_ctx.clone();
+            let build_icons =
+                ec_icons::IconService::new_large(paths.icons_dir(), move || bi_ctx.request_repaint());
             let mut app = App {
                 paths,
                 config,
@@ -1274,6 +2256,18 @@ fn main() -> eframe::Result {
                 stash_icons: icons::IconTextures::new(Some(st_icons)),
                 stash_seq: 0,
                 no_save: false,
+                maximized_once: !args.minimized,
+                mech,
+                mech_overlay: mechanics_overlay::MechanicsOverlay::default(),
+                mech_seq: 0,
+                build: build::BuildState {
+                    icons: Some(icons::IconTextures::mipmapped(Some(build_icons))),
+                    ..Default::default()
+                },
+                build_worker: None,
+                build_win: build_window::BuildWindow::default(),
+                build_in_use: false,
+                build_waker,
                 // Recién arrancada y oculta también cuenta como reposo.
                 idle_since: Some(0.0),
                 refresher,
@@ -1303,9 +2297,31 @@ fn main() -> eframe::Result {
             if std::env::var("EXILE_STASH_REFRESH").is_ok_and(|v| v == "1") {
                 app.run_stash(stash_view::StashCommand::Refresh);
             }
+            // `EXILE_MECH_IMAGE=<png>`: escanea esa imagen al arrancar (pruebas sin el juego delante).
+            #[cfg(debug_assertions)]
+            if std::env::var("EXILE_MECH_IMAGE").is_ok()
+                && let (Some(league), Some(w)) = (app.config.league.clone(), &app.mech)
+            {
+                app.mech_seq += 1;
+                w.scan(mechanics::ScanRequest {
+                    seq: app.mech_seq,
+                    game: (0, 0, 1, 1),
+                    cursor: None,
+                    league,
+                });
+            }
             match std::env::var("EXILE_START_TAB").as_deref() {
                 Ok("precios") => app.window.tab = main_window::Tab::Precios,
                 Ok("alijo") => app.window.tab = main_window::Tab::Alijo,
+                Ok("build") => app.window.tab = main_window::Tab::Build,
+                Ok("pasivas") => {
+                    app.window.tab = main_window::Tab::Build;
+                    app.build.view = build::View::Pasivas;
+                }
+                Ok("gemas") => {
+                    app.window.tab = main_window::Tab::Build;
+                    app.build.view = build::View::Gemas;
+                }
                 _ => {}
             }
             Ok(Box::new(app))
