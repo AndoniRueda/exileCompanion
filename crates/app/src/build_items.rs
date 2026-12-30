@@ -227,7 +227,6 @@ impl App {
                 .collect(),
             chaos_ex: self.ex_per(budget::Currency::Chaos),
             divine_ex: self.ex_per(budget::Currency::Divine),
-            compare_pc: self.config.build.compare_in_price_check,
             stash_ex: self.stash_currency_ex(),
         }
     }
@@ -337,17 +336,13 @@ impl App {
                     tracing::warn!(%e, "no se pudo abrir el navegador");
                 }
             }
-            BuildCommand::SetComparePc(on) => {
-                self.config.build.compare_in_price_check = on;
-                self.save_config();
-            }
             _ => {}
         }
     }
 
     /// Tras un `Alt+D` con objeto: la comparación con la build, si el ajuste está activado.
     pub(crate) fn compare_with_build(&mut self, text: &str) {
-        if !self.config.build.compare_in_price_check || text.is_empty() {
+        if text.is_empty() {
             return;
         }
         self.ensure_build();
@@ -367,9 +362,6 @@ impl App {
     /// La comparación para el panel del price check.
     pub(crate) fn build_cmp_view(&self) -> Option<crate::pricecheck_panel::BuildCmp> {
         use crate::pricecheck_panel::{BuildCmp, CmpSlot};
-        if !self.config.build.compare_in_price_check {
-            return None;
-        }
         match &self.build.compare {
             None if self.build.compare_pending => Some(BuildCmp::Waiting),
             None | Some((_, Ok((None, _)))) => None,

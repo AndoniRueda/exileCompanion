@@ -74,6 +74,8 @@ pub enum View {
         /// Tus price checks anteriores de esta base (historial local), del más reciente al más antiguo.
         history: Vec<CheckRecord>,
     },
+    /// Solo la comparación con la build (atajo propio, sin price check).
+    Compare { item: Box<Item> },
 }
 
 /// Órdenes del panel a la app.
@@ -123,35 +125,81 @@ pub struct CmpSlot {
     pub score: f64,
 }
 
-/// El detalle de PoB2 con sus colores; las cabeceras («Equipping this item in…») en texto normal.
-fn pob_lines(ui: &mut egui::Ui, lines: &[ec_build::tooltip::TipLine], s: f32) {
-    use ec_build::tooltip::{TipLine, spans};
+/// Una fila de stat de PoB2 con sus colores (`^x…`).
+fn colored_row(ui: &mut egui::Ui, row: &str, s: f32) {
+    use ec_build::tooltip::spans;
+    let mut job = egui::text::LayoutJob::default();
+    for (c, t) in spans(row, [200, 200, 200]) {
+        let [r, g, b] = c;
+        job.append(
+            &t,
+            0.0,
+            egui::TextFormat::simple(egui::FontId::proportional(11.0 * s), Color32::from_rgb(r, g, b)),
+        );
+    }
+    ui.label(job);
+}
+
+/// Agrupa el detalle de PoB2 por slot: cada «Equipping this item in X will give you:» abre un grupo con
+/// sus filas de cambio (sin la cabecera ni el «(replacing …)», que ya salen en el veredicto).
+fn group_by_slot(lines: &[ec_build::tooltip::TipLine]) -> Vec<(String, Vec<String>)> {
+    use ec_build::tooltip::{TipLine, plain};
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
     for l in lines {
         let TipLine::Text { text, .. } = l else { continue };
         for row in text.split('\n') {
-            let mut job = egui::text::LayoutJob::default();
-            for (c, t) in spans(row, [200, 200, 200]) {
-                let [r, g, b] = c;
-                job.append(
-                    &t,
-                    0.0,
-                    egui::TextFormat::simple(
-                        egui::FontId::proportional(12.5 * s),
-                        Color32::from_rgb(r, g, b),
-                    ),
-                );
+            let p = plain(row);
+            let pt = p.trim();
+            if pt.contains("will give you") {
+                let slot = p
+                    .split(" in ")
+                    .nth(1)
+                    .and_then(|x| x.split(" will give you").next())
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                out.push((slot, Vec::new()));
+            } else if pt.is_empty() || pt.starts_with("(replacing") {
+                // cabecera o relleno: no es un cambio de stat.
+            } else if let Some(g) = out.last_mut() {
+                g.1.push(row.to_owned());
             }
-            if row.contains("will give you") {
-                ui.add_space(4.0 * s);
-            }
-            ui.label(job);
         }
+    }
+    out
+}
+
+/// Veredicto de un slot (nombre, «en vez de X» y mejora/peor con la puntuación).
+fn slot_verdict(ui: &mut egui::Ui, c: &CmpSlot) {
+    let (verdict, col) = if c.score > 2.0 {
+        ("mejora", UP)
+    } else if c.score < -2.0 {
+        ("peor", DOWN)
+    } else {
+        ("igual", TEXT)
+    };
+    ui.label(
+        RichText::new(format!("{} · {verdict} ({:+.0})", crate::build_view::slot_es(&c.slot), c.score))
+            .color(col)
+            .strong(),
+    );
+    if let Some(e) = &c.equipped {
+        ui.label(RichText::new(format!("en vez de {}", e.split(',').next().unwrap_or(e))).color(MUTED).small());
     }
 }
 
-fn build_cmp(ui: &mut egui::Ui, cmp: &BuildCmp, s: f32) {
+/// «Con tu build»: por cada slot donde encaja el objeto, su veredicto y el detalle de PoB2 (verde lo que
+/// gana, rojo lo que pierde). Si encaja en varios slots, se muestran en columnas, uno al lado de otro.
+fn build_cmp(ui: &mut egui::Ui, item_name: &str, cmp: &BuildCmp, s: f32) {
     card(ui, s, |ui| {
-        ui.label(RichText::new("Con tu build").color(GOLD).strong());
+        // Muchas líneas por slot: se aprietan para que el panel no crezca de más.
+        ui.spacing_mut().item_spacing.y = 1.5 * s;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Con tu build").color(GOLD).strong());
+            if !item_name.is_empty() {
+                ui.label(RichText::new(item_name).color(MUTED));
+            }
+        });
         match cmp {
             BuildCmp::Waiting => {
                 ui.horizontal(|ui| {
@@ -163,30 +211,34 @@ fn build_cmp(ui: &mut egui::Ui, cmp: &BuildCmp, s: f32) {
                 ui.label(RichText::new(e).color(MUTED));
             }
             BuildCmp::Ready(slots, lines) => {
-                for c in slots {
-                    let (verdict, col) = if c.score > 2.0 {
-                        ("mejora", UP)
-                    } else if c.score < -2.0 {
-                        ("peor", DOWN)
-                    } else {
-                        ("igual", TEXT)
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(crate::build_view::slot_es(&c.slot)).color(TEXT));
-                        if let Some(e) = &c.equipped {
-                            ui.label(
-                                RichText::new(format!("en vez de {}", e.split(',').next().unwrap_or(e)))
-                                    .color(MUTED),
-                            );
+                let groups = group_by_slot(lines);
+                if groups.is_empty() {
+                    for c in slots {
+                        slot_verdict(ui, c);
+                    }
+                    return;
+                }
+                let col = |ui: &mut egui::Ui, (slot, rows): &(String, Vec<String>)| {
+                    match slots.iter().find(|c| c.slot == *slot) {
+                        Some(c) => slot_verdict(ui, c),
+                        None => {
+                            ui.label(RichText::new(crate::build_view::slot_es(slot)).color(TEXT).strong());
                         }
-                        ui.label(
-                            RichText::new(format!("{verdict} ({:+.0})", c.score))
-                                .color(col)
-                                .strong(),
-                        );
+                    }
+                    ui.add_space(2.0 * s);
+                    for row in rows {
+                        colored_row(ui, row, s);
+                    }
+                };
+                if groups.len() == 1 {
+                    col(ui, &groups[0]);
+                } else {
+                    ui.columns(groups.len(), |cs| {
+                        for (i, g) in groups.iter().enumerate() {
+                            col(&mut cs[i], g);
+                        }
                     });
                 }
-                pob_lines(ui, lines, s);
             }
         }
     });
@@ -299,12 +351,48 @@ impl PriceCheckPanel {
             game_rect.h as f32,
         );
         let s = (gh / 1440.0).clamp(0.6, 1.6);
-        let wide = matches!(view, View::Trade { .. });
-        let w = (if wide { 470.0 } else { 340.0 } * s).min(gw * 0.35);
-        let h = if wide {
-            (1300.0 * s).min(gh * 0.94)
+        let wide = matches!(view, View::Trade { .. } | View::Compare { .. });
+        let (w, h) = if matches!(view, View::Compare { .. }) {
+            // A medida de la comparación: una columna por slot y el alto medido (las líneas pueden partirse
+            // en dos), para que el panel acabe justo debajo de la última estadística.
+            match &self.build_cmp {
+                Some(BuildCmp::Ready(_, lines)) => {
+                    let g = group_by_slot(lines);
+                    #[allow(clippy::cast_precision_loss)]
+                    let n = g.len().max(1) as f32;
+                    let w = ((220.0 * n + 24.0) * s).clamp(300.0 * s, gw * 0.55);
+                    let col_wrap = (w / n) - 22.0 * s;
+                    let font = egui::FontId::proportional(11.0 * s);
+                    let gap = 1.5 * s;
+                    let col_h = g
+                        .iter()
+                        .map(|(_, rows)| {
+                            rows.iter()
+                                .map(|row| {
+                                    let t = ec_build::tooltip::plain(row);
+                                    ctx.fonts_mut(|f| f.layout(t, font.clone(), Color32::WHITE, col_wrap))
+                                        .size()
+                                        .y
+                                        + gap
+                                })
+                                .sum::<f32>()
+                        })
+                        .fold(0.0_f32, f32::max);
+                    // Cabecera, veredicto («en vez de»), espaciados y márgenes de la tarjeta y la ventana
+                    // (con holgura para que no salga la barra de scroll).
+                    let h = (col_h + 100.0 * s).clamp(120.0 * s, gh * 0.92);
+                    (w, h)
+                }
+                _ => (320.0 * s, 160.0 * s),
+            }
         } else {
-            (190.0 * s).min(gh * 0.6)
+            let w = (if wide { 470.0 } else { 340.0 } * s).min(gw * 0.35);
+            let h = if wide {
+                (1300.0 * s).min(gh * 0.94)
+            } else {
+                (190.0 * s).min(gh * 0.6)
+            };
+            (w, h)
         };
         #[allow(clippy::cast_precision_loss)]
         let (cx, cy) = (self.anchor.0 as f32, self.anchor.1 as f32);
@@ -420,10 +508,24 @@ impl PriceCheckPanel {
                                         preview,
                                         history,
                                     };
-                                    if let Some(cmp) = cmp {
-                                        build_cmp(ui, cmp, s);
-                                    }
                                     trade(ui, item, st, &mut actions, c);
+                                }
+                                View::Compare { item } => {
+                                    let name = item
+                                        .name
+                                        .as_deref()
+                                        .filter(|n| !n.is_empty())
+                                        .unwrap_or(item.base.as_str());
+                                    match cmp {
+                                        Some(cmp) => build_cmp(ui, name, cmp, s),
+                                        None => card(ui, s, |ui| {
+                                            ui.label(RichText::new("Con tu build").color(GOLD).strong());
+                                            ui.label(
+                                                RichText::new("Este objeto no encaja en ningún slot de tu build.")
+                                                    .color(MUTED),
+                                            );
+                                        }),
+                                    }
                                 }
                             });
                     });
@@ -1637,7 +1739,34 @@ fn iso_age(iso: &str, now: i64) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_box, iso_age, parse_box};
+    use super::{fmt_box, group_by_slot, iso_age, parse_box};
+    use ec_build::tooltip::TipLine;
+
+    fn txt(t: &str) -> TipLine {
+        TipLine::Text {
+            size: 14,
+            text: t.to_owned(),
+            italic: false,
+        }
+    }
+
+    #[test]
+    fn compare_detail_groups_by_slot() {
+        // Un anillo que encaja en los dos slots: dos cabeceras «… in Ring N will give you:».
+        let lines = vec![
+            txt("^7Equipping this item in Ring 2 will give you:\n(replacing ^xFFFF77Beast Knuckle^7)"),
+            txt("^xDD0022-251.8 Average Damage (-6.4%)"),
+            txt("^x33FF33+40 to maximum Life"),
+            txt("^7Equipping this item in Ring 1 will give you:\n(replacing ^xFFFF77Gold Ring^7)"),
+            txt("^x33FF33+12% to Fire Resistance"),
+        ];
+        let g = group_by_slot(&lines);
+        assert_eq!(g.len(), 2, "un grupo por slot");
+        assert_eq!(g[0].0, "Ring 2");
+        assert_eq!(g[0].1.len(), 2, "sus dos cambios, sin cabecera ni «(replacing …)»");
+        assert_eq!(g[1].0, "Ring 1");
+        assert_eq!(g[1].1.len(), 1);
+    }
 
     #[test]
     fn iso_dates() {

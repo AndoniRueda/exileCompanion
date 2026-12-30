@@ -14,7 +14,6 @@ pub struct BudgetView {
     /// Exalted por unidad de Chaos y de Divine.
     pub chaos_ex: Option<f64>,
     pub divine_ex: Option<f64>,
-    pub compare_pc: bool,
     pub stash_ex: f64,
 }
 
@@ -107,15 +106,6 @@ pub fn budget_bar(ui: &mut egui::Ui, st: &mut BuildState, c: &BuildCtx, out: &mu
         {
             st.budget_input.clear();
             out.push(BuildCommand::UseStashCurrency);
-        }
-        ui.separator();
-        let mut cmp = c.budget.compare_pc;
-        if ui
-            .checkbox(&mut cmp, "Comparar con mi build en Alt+D")
-            .on_hover_text("El price check añade qué haría el objeto en tu build (abre el motor de PoB2 si está cerrado)")
-            .changed()
-        {
-            out.push(BuildCommand::SetComparePc(cmp));
         }
     });
 }

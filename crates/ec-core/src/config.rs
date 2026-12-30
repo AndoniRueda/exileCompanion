@@ -118,7 +118,7 @@ impl Default for BudgetConfig {
 /// Monedas admitidas en el presupuesto.
 pub const BUDGET_CURRENCIES: [&str; 3] = ["exalted", "chaos", "divine"];
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub struct BuildConfig {
     /// Carpeta de Path of Building 2 elegida por el usuario (si no, se busca sola).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,26 +149,6 @@ pub struct BuildConfig {
     pub budget: BudgetConfig,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub budget_slot: BTreeMap<String, BudgetConfig>,
-    /// Comparar con la build en el price check (Alt+D).
-    pub compare_in_price_check: bool,
-}
-
-impl Default for BuildConfig {
-    fn default() -> Self {
-        Self {
-            pob2_dir: None,
-            last_build: None,
-            guide: None,
-            guide_source: None,
-            character_build: None,
-            guide_stage: BTreeMap::new(),
-            main_skill: BTreeMap::new(),
-            combat: BTreeMap::new(),
-            budget: BudgetConfig::default(),
-            budget_slot: BTreeMap::new(),
-            compare_in_price_check: true,
-        }
-    }
 }
 
 fn parse_budget(v: &toml::Value) -> Option<BudgetConfig> {
@@ -213,6 +193,7 @@ impl Default for Config {
             ("window.show", "Alt+Shift+W"),
             ("overlay.demo_panel", "Alt+Shift+P"),
             ("pricecheck.run", "Alt+D"),
+            ("pricecheck.compare", "Alt+C"),
             ("stash.toggle", "Alt+Shift+S"),
             ("mechanics.scan", "Alt+Shift+R"),
             ("build.toggle", "Alt+Shift+B"),
@@ -454,12 +435,6 @@ fn parse_build(b: &toml::Value, out: &mut BuildConfig, warn: &mut Vec<String>) {
                 }
                 None => warn.push(format!("`build.budget_slot.{slot}` inválido: se ignora")),
             }
-        }
-    }
-    if let Some(v) = t.get("compare_in_price_check") {
-        match v.as_bool() {
-            Some(b) => out.compare_in_price_check = b,
-            None => warn.push("`build.compare_in_price_check` debe ser true/false".to_owned()),
         }
     }
 }

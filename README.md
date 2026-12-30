@@ -83,6 +83,7 @@ Solo actúan con PoE2 en primer plano. Fuera del juego, esas teclas llegan a la 
 | `Alt+Shift+O` | Mostrar u ocultar el overlay |
 | `Alt+Shift+W` | Abrir la ventana principal |
 | `Alt+D` | **Price check** del objeto bajo el cursor |
+| `Alt+C` | **Comparar** el objeto bajo el cursor **con tu build** (qué haría en cada slot donde encaja) |
 | `Alt+Shift+S` | **Alijo** sobre el juego (`Esc` o el mismo atajo lo cierran) |
 | `Alt+Shift+R` | **Precios de las recompensas** de Ritual (Favours) y Expedition (Runeshape, vendedores) |
 | `Alt+Shift+B` | **Build y mejoras** sobre el juego (`Esc`, el mismo atajo o cambiar de aplicación la cierran) |
@@ -213,7 +214,7 @@ Mejorado nunca empeora tu build: equipo, gemas y árbol de la guía solo entran 
   - **Abrir búsqueda** abre la búsqueda en el navegador. **Copiar mensaje** copia el mensaje de compra del vendedor, para pegarlo tú en el chat.
 - **Plan de compras:** marca los slots (por defecto, los flojos que se pueden mejorar) y la app reparte el presupuesto entre ellos para que la build mejore lo máximo posible. Después calcula con PoB2 los totales con todo lo elegido puesto a la vez.
   - Hace una búsqueda por slot, en cola, respetando los límites del trade, y se puede **Detener**: el reparto se hace con lo leído hasta entonces.
-- **Con tu build en `Alt+D`:** el price check añade qué haría el objeto frente al que llevas en ese slot: antes y después, y el veredicto *mejora*, *igual* o *peor*. Si el motor de PoB2 está cerrado, lo abre. Se desactiva en la pestaña Build (*Comparar con mi build en Alt+D*).
+- **Comparar con tu build (`Alt+C`):** con el ratón sobre un objeto, `Alt+C` muestra qué haría en tu build, en un panel aparte del price check (que sigue en `Alt+D`). Por cada slot donde encaja el objeto (p. ej. los dos anillos o las dos armas) da el veredicto *mejora*, *igual* o *peor* y el detalle de PoB2: en verde lo que ganas, en rojo lo que pierdes. Si encaja en varios slots, se ven **uno al lado del otro**. Si el motor de PoB2 está cerrado, lo abre.
 
 Notas:
 - Frascos y charms solo se valoran por sus mods: PoB2 no los cuenta siempre activos.
@@ -280,6 +281,7 @@ autostart = false
 "window.show" = "Alt+Shift+W"
 "overlay.demo_panel" = "Alt+Shift+P"
 "pricecheck.run" = "Alt+D"
+"pricecheck.compare" = "Alt+C"
 "stash.toggle" = "Alt+Shift+S"
 "mechanics.scan" = "Alt+Shift+R"
 "build.toggle" = "Alt+Shift+B"
@@ -293,7 +295,6 @@ last_build = "code"                  # ruta del XML o "code"; la app lo recuerda
 character_build = 'C:\ruta\build.xml'        # si no, tu personaje importado más reciente
 guide_source = "code"                # guía de PoB2: "code" o la ruta de un XML
 guide = "Nombre de la guía .build"
-compare_in_price_check = true        # «Con tu build» en Alt+D
 
 [build.budget]                       # amount = 0: sin límite
 amount = 2.5

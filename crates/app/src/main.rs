@@ -111,6 +111,8 @@ struct App {
     rates: (f64, Currencies),
     /// Número de la última petición al trade (para ignorar respuestas atrasadas).
     pc_seq: u64,
+    /// El próximo objeto copiado va a la comparación con la build, no al price check (atajo Alt+C).
+    compare_next: bool,
     /// Alijo (spec 004): estado compartido por la pestaña y la ventana sobre el juego.
     stash: stash::StashState,
     stash_win: stash_window::StashWindow,
@@ -161,6 +163,7 @@ impl App {
                 }
                 AppEvent::Action(a) if *a == actions::QUIT => self.quit(ctx),
                 AppEvent::Action(a) if *a == actions::PRICE_CHECK => self.on_price_check(),
+                AppEvent::Action(a) if *a == actions::BUILD_COMPARE => self.on_build_compare(),
                 AppEvent::Action(a) if *a == actions::PRICE_CHECK_CLOSE => self.close_price_check(),
                 AppEvent::Action(a) if *a == actions::STASH_TOGGLE => self.toggle_stash_window(),
                 AppEvent::Action(a) if *a == actions::MECH_SCAN => self.on_mech_scan(ctx),
@@ -282,6 +285,39 @@ impl App {
         if let Some(w) = &self.pricecheck {
             w.copy(self.config.price_check.copy_chord.chord());
         }
+    }
+
+    /// Atajo de comparación con la build: copia el objeto; su resultado va a la comparación, no al price check.
+    fn on_build_compare(&mut self) {
+        if self.pc_panel.is_open() {
+            self.close_price_check();
+            return;
+        }
+        if !self.state.game.hotkeys_active() {
+            return;
+        }
+        self.compare_next = true;
+        if let Some(w) = &self.pricecheck {
+            w.copy(self.config.price_check.copy_chord.chord());
+        }
+    }
+
+    /// Objeto copiado con el atajo de comparación: solo «Con tu build», sin price check.
+    fn on_item_compare(&mut self, item: ec_items::Item, now: f64) {
+        self.ensure_build();
+        if self.build.loaded.is_none() && self.build.source.is_none() {
+            self.open_price_check(
+                PcView::Message {
+                    text: "Carga una build (pestaña Build) para comparar objetos con ella.".into(),
+                    link: None,
+                },
+                now,
+                true,
+            );
+            return;
+        }
+        self.compare_with_build(&item.raw);
+        self.open_price_check(PcView::Compare { item: Box::new(item) }, now, false);
     }
 
     fn close_price_check(&mut self) {
@@ -664,8 +700,7 @@ impl App {
             | C::TogglePlanSlot(_)
             | C::UseStashCurrency
             | C::CopyText(_)
-            | C::OpenUrl(_)
-            | C::SetComparePc(_)) => self.run_build_items(other),
+            | C::OpenUrl(_)) => self.run_build_items(other),
             C::SelectGuide(g) => self.select_guide(g),
         }
     }
@@ -1480,7 +1515,13 @@ impl App {
                 r @ (Reply::Proposal(..) | Reply::ProposalFailed(..) | Reply::RealItems { .. }) => {
                     self.on_build_trade(r);
                 }
-                Reply::Copied(Ok(item)) => self.on_item(*item, now),
+                Reply::Copied(Ok(item)) => {
+                    if std::mem::take(&mut self.compare_next) {
+                        self.on_item_compare(*item, now);
+                    } else {
+                        self.on_item(*item, now);
+                    }
+                }
                 Reply::Copied(Err(CopyError::NoItem)) => {
                     self.open_price_check(
                         PcView::Message {
@@ -1614,8 +1655,7 @@ impl App {
                 .as_ref()
                 .and_then(|c| c.check_history(&league, &item.base, 5).ok())
                 .unwrap_or_default();
-            // Con la build cargada: qué haría el objeto frente a lo que llevas (spec 008 US4).
-            self.compare_with_build(&item.raw.clone());
+            // La comparación con la build va en su propio atajo (Alt+C), no en el price check.
             let rates = self.currency_rates();
             self.pc_seq += 1;
             if let Some(w) = &self.pricecheck {
@@ -2251,6 +2291,7 @@ fn main() -> eframe::Result {
                 pc_panel: PriceCheckPanel::new(icons::IconTextures::new(Some(pc_icons))),
                 rates: (0.0, HashMap::new()),
                 pc_seq: 0,
+                compare_next: false,
                 stash: stash::StashState::default(),
                 stash_win: stash_window::StashWindow::default(),
                 stash_icons: icons::IconTextures::new(Some(st_icons)),

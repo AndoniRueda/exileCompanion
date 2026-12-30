@@ -8,6 +8,8 @@ pub const WINDOW_SHOW: ActionId = ActionId("window.show");
 pub const DEMO_PANEL: ActionId = ActionId("overlay.demo_panel");
 /// Price check del objeto bajo el cursor (spec 003).
 pub const PRICE_CHECK: ActionId = ActionId("pricecheck.run");
+/// Comparar el objeto bajo el cursor con lo que llevas en la build (spec 008 US4).
+pub const BUILD_COMPARE: ActionId = ActionId("pricecheck.compare");
 /// Esc mientras el panel del price check está abierto (atajo temporal, sin configuración).
 pub const PRICE_CHECK_CLOSE: ActionId = ActionId("pricecheck.close");
 /// Ventana del alijo sobre el juego (spec 004 FR-003a).
@@ -49,6 +51,12 @@ pub fn registry() -> ActionRegistry {
         id: PRICE_CHECK,
         label_es: "Price check del objeto bajo el cursor",
         default_chord: Some("Alt+D"),
+        opens_panel: false,
+    });
+    r.register(ActionSpec {
+        id: BUILD_COMPARE,
+        label_es: "Comparar el objeto con tu build",
+        default_chord: Some("Alt+C"),
         opens_panel: false,
     });
     r.register(ActionSpec {

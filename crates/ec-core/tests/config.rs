@@ -153,7 +153,6 @@ fn budget_round_trips() {
     use ec_core::config::Config;
     let (c, w) = Config::parse(
         "[build]
-compare_in_price_check = false
 [build.budget]
 amount = 2.5
 currency = \"divine\"
@@ -169,9 +168,6 @@ currency = \"mirror\"
     assert!((c.build.budget.amount - 2.5).abs() < 1e-9);
     assert_eq!(c.build.budget.currency, "divine");
     assert_eq!(c.build.budget_slot["Weapon 1"].currency, "exalted");
-    assert!(!c.build.compare_in_price_check);
-    let (d, _) = Config::parse("");
-    assert!(d.build.compare_in_price_check, "activado por defecto");
     let (back, w2) = Config::parse(&toml::to_string_pretty(&c).unwrap());
     assert!(w2.is_empty(), "{w2:?}");
     assert_eq!(back.build, c.build);

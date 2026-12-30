@@ -61,7 +61,6 @@ pub enum BuildCommand {
     /// Copiar al portapapeles (mensaje de compra).
     CopyText(String),
     OpenUrl(String),
-    SetComparePc(bool),
     /// Skill principal de la build (`None` = automática: la de la guía o la de PoB2).
     SetMainSkill(Option<String>),
     /// Situaciones de combate de la build (opción de PoB2 → valor; 0 = sin marcar).
